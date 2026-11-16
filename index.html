@@ -1049,7 +1049,6 @@ tbody tr.clickable:hover td{background:var(--brand-tint);}
 }
 /* KPI tiles: all white and equal; the theme shows in the details */
 .kpi-cell{position:relative;}
-.kpi-cell::after{content:''; position:absolute; left:22px; right:22px; bottom:0; height:2px; border-radius:2px 2px 0 0; background:linear-gradient(90deg, var(--gold-bright), rgba(210,164,92,0)); opacity:.7;}
 .kpi-icon{background:var(--gold-tint); color:var(--brand); box-shadow:inset 0 0 0 1px rgba(156,117,53,.18);}
 .kpi-icon.warning{background:var(--warning-tint); color:var(--warning); box-shadow:inset 0 0 0 1px rgba(180,119,34,.2);}
 .kpi-icon.danger{background:var(--danger-tint); color:var(--danger); box-shadow:inset 0 0 0 1px rgba(179,58,50,.16);}
@@ -2000,6 +1999,7 @@ function formatPriceInput(el){
   el.value = raw === '' ? '' : parseInt(raw, 10).toLocaleString('id-ID');
 }
 function parsePriceInput(value){
+  if(typeof value === 'number' && isFinite(value)) return Math.max(0, Math.round(value));
   return parseInt(String(value||'').replace(/[^\d]/g, ''), 10) || 0;
 }
 // Sama seperti formatPriceInput/parsePriceInput di atas, tapi untuk kuantitas
@@ -3720,10 +3720,11 @@ async function actionBulkAddItems(rows){
     if(!name){ skipped++; continue; }
     const dup = state.items.find(i=>i.name.toLowerCase()===name.toLowerCase()) || (row.kode && state.items.find(i=>(i.kode||'').toLowerCase()===row.kode.trim().toLowerCase()));
     if(dup){ skipped++; continue; }
-    const newItem = { kode: row.kode || nextItemCode(), name, category: row.category || ITEM_CATEGORIES[0], uom: row.uom || 'pcs', lastPrice: row.price || 0, reorderLevel: row.reorderLevel || 0, createdAt: new Date().toISOString() };
+    const newItem = { kode: row.kode || nextItemCode(row.category), name, category: row.category || ITEM_CATEGORIES[0], uom: row.uom || 'pcs', lastPrice: row.price || 0, reorderLevel: row.reorderLevel || 0, createdAt: new Date().toISOString() };
     await db.collection('items').add(newItem);
     const optimistic = {...newItem, id: 'temp_'+uid()};
     state.items.push(optimistic); itemIndex[optimistic.id] = optimistic;
+    if(state.allItems) state.allItems.push(optimistic);
     added++;
   }
   return {added, skipped};
@@ -4950,12 +4951,14 @@ function renderStokOpname(){
                   <button class="btn btn-sm btn-outline" onclick="openOpnameCounting('${w.id}')">Edit Opname</button>
                   <button class="icon-btn" title="Kunci hasil opname ${escapeHtml(w.name)} -- final, stok disesuaikan, tidak bisa diubah lagi" onclick="confirmLockOpname('${w.id}','${periodKey}')">${ICONS.lock}</button>
                   ${(reopenInfo && isMaster) ? `<button class="btn btn-sm btn-outline" onclick="confirmCloseOpnameReopen('${w.id}','${periodKey}')">Batal Buka Kunci</button>` : ''}
+                  ${!reopenInfo ? `<button class="btn btn-sm btn-outline" style="color:var(--danger);" title="Hapus draft hitung ini -- stok tidak berubah" onclick="confirmDiscardOpnameDraft('${w.id}','${periodKey}')">Batalkan Draft</button>` : ''}
                 </div>`;
               } else if(draft){
                 actionsHtml = `<div style="display:flex; gap:6px;">
                   <button class="btn btn-sm btn-outline" onclick="openOpnameCounting('${w.id}')">Lanjutkan Opname</button>
                   <button class="icon-btn" title="Tandai hampir final -- stok belum disesuaikan, masih bisa diedit" onclick="markOpnameDraftChecked('${w.id}','${periodKey}')">${ICONS.check}</button>
                   ${(reopenInfo && isMaster) ? `<button class="btn btn-sm btn-outline" onclick="confirmCloseOpnameReopen('${w.id}','${periodKey}')">Batal Buka Kunci</button>` : ''}
+                  ${!reopenInfo ? `<button class="btn btn-sm btn-outline" style="color:var(--danger);" title="Hapus draft hitung ini -- stok tidak berubah" onclick="confirmDiscardOpnameDraft('${w.id}','${periodKey}')">Batalkan Draft</button>` : ''}
                 </div>`;
               } else if(reopenInfo){
                 setTimeout(()=>ensureRevisionDraft(w.id, periodKey), 0);
@@ -5147,6 +5150,37 @@ async function markOpnameDraftChecked(locationId, periodKey){
     toast('Opname ' + whName(locationId) + ' ditandai hampir final.');
   }catch(err){
     toast(err.message || 'Gagal menandai hampir final. Coba lagi.', true);
+  }
+}
+// Batalkan draft hitung (bukan revisi) yang salah buka/salah isi: hanya menghapus draft-nya. Stok & nilai tidak
+// berubah karena stok baru disesuaikan saat dikunci. Lokasi kembali berstatus "Belum". Revisi (setelah Buka Kunci)
+// tidak lewat sini -- pakai "Batal Buka Kunci" (Master).
+function confirmDiscardOpnameDraft(locationId, periodKey){
+  if(!canManageGudang(currentRole())){ toast('Hanya Master User dan Receiving yang dapat membatalkan draft opname.', true); return; }
+  const dr = findOpnameDraft(locationId, periodKey);
+  if(!dr){ toast('Draft tidak ditemukan.'); return; }
+  if(dr.revision){ toast('Ini draft revisi dari lokasi yang dibuka kuncinya — gunakan "Batal Buka Kunci" (Master).', true); return; }
+  const n = Object.keys(dr.counts||{}).length;
+  openConfirm(
+    'Batalkan Draft Opname',
+    'Draft hitung ' + whName(locationId) + ' — ' + periodLabel(periodKey) + (n ? ' (' + n + ' barang sudah terisi)' : '') + ' akan dihapus dan lokasi kembali berstatus "Belum". Stok dan nilai TIDAK berubah (stok baru berubah saat dikunci). Hitungan yang sudah diisi hilang dan tidak bisa dikembalikan.',
+    ()=>discardOpnameDraft(locationId, periodKey),
+    'Hapus Draft', true
+  );
+}
+async function discardOpnameDraft(locationId, periodKey){
+  try{
+    const ref = db.doc('opnameDrafts/' + opnameDraftDocId(locationId, periodKey));
+    // Re-cek ke database: jangan hapus kalau ternyata ini draft revisi.
+    const snap = await ref.get();
+    if(snap && snap.exists && snap.data().revision){ toast('Ini draft revisi — gunakan "Batal Buka Kunci" (Master).', true); return; }
+    if(opnameDraftSaveTimer){ clearTimeout(opnameDraftSaveTimer); opnameDraftSaveTimer = null; }
+    await ref.delete();
+    state.opnameDrafts = state.opnameDrafts.filter(d=>!(d.locationId===locationId && d.periodKey===periodKey));
+    toast('Draft opname ' + whName(locationId) + ' dibatalkan.');
+    render();
+  }catch(err){
+    toast(err.message || 'Gagal membatalkan draft. Coba lagi.', true);
   }
 }
 function confirmLockOpname(locationId, periodKey){
@@ -8643,6 +8677,185 @@ function setWipItemsSearch(v){ state.wipItemsSearch = v; state.wipItemsPage = 1;
 function setWipItemsCategory(v){ state.wipItemsCategory = v; state.wipItemsPage = 1; render(); }
 function resetWipItemsFilters(){ state.wipItemsSearch=''; state.wipItemsCategory=''; state.wipItemsColSort=null; state.wipItemsPage=1; render(); }
 function setWipItemsPage(p){ state.wipItemsPage = p; render(); }
+
+/* Export / import Excel untuk Barang WIP (mirip tab Barang, tanpa stok & reorder level -- WIP tidak punya stok). */
+function exportWipItemsExcel(){
+  if(!canEditMaster(currentRole())) return;
+  const list = getWipItemsMaster();
+  const rows = list.map(i=>({
+    'Kode Barang': i.kode || '',
+    'Nama Barang': i.name || '',
+    'Kategori': i.category || '',
+    'Satuan': i.uom || '',
+    'Harga per Satuan': i.lastPrice || 0,
+  }));
+  if(rows.length===0){ toast('Tidak ada barang WIP untuk diekspor.', true); return; }
+  if(!window.XLSXStyle){ toast('Library Excel belum siap termuat, coba lagi sebentar.', true); return; }
+  const COLS = 5;
+  const ws = XLSXStyle.utils.json_to_sheet(rows);
+  ws['!cols'] = [{wch:14},{wch:32},{wch:14},{wch:10},{wch:16}];
+  xlsxSetColFormats(ws, {4: XLFMT_RP}, 1);
+  xlStyleRow(ws, 0, COLS, xlHeaderStyle());
+  xlStyleBody(ws, 1, rows.length+1, COLS, [4]);
+  const wb = XLSXStyle.utils.book_new();
+  XLSXStyle.utils.book_append_sheet(wb, ws, 'Barang WIP');
+  XLSXStyle.writeFile(wb, 'barang-wip-export.xlsx');
+}
+function downloadWipTemplate(){
+  if(!window.XLSXStyle){ toast('Library Excel belum siap termuat, coba lagi sebentar.', true); return; }
+  const COLS = 5;
+  const wsData = [['Nama Barang','Kode Barang','Kategori','Satuan','Harga'], ['cth. Adonan Basah','', 'WIP Kitchen', 'kg', 25000]];
+  const ws = XLSXStyle.utils.aoa_to_sheet(wsData);
+  ws['!cols'] = [{wch:32},{wch:14},{wch:14},{wch:10},{wch:12}];
+  xlsxSetColFormats(ws, {4: XLFMT_RP}, 1);
+  xlStyleRow(ws, 0, COLS, xlHeaderStyle());
+  xlStyleBody(ws, 1, wsData.length, COLS, [4]);
+  const wb = XLSXStyle.utils.book_new();
+  XLSXStyle.utils.book_append_sheet(wb, ws, 'Barang WIP');
+  XLSXStyle.writeFile(wb, 'template-barang-wip.xlsx');
+}
+function openWipImportModal(){
+  if(!canEditMaster(currentRole())) return;
+  importRows = [];
+  const body = `
+    <div id="impError"></div>
+    <div class="lock-note"><b>Cara pakai:</b> klik Export Excel dulu, ubah di Excel (Nama, Satuan, Harga), lalu import file itu. Baris dicocokkan lewat <b>Kode Barang</b>: kode yang sudah ada = diperbarui (nama/satuan/harga), kode baru atau kosong = barang WIP baru (isi Kategori: WIP Kitchen / WIP Bar; kode otomatis K-xxx / B-xxx kalau kosong; kode manual harus berawalan K- untuk Kitchen atau B- untuk Bar). Kategori barang yang sudah ada tidak bisa diubah. Sel Nama/Satuan/Harga yang dikosongkan = tidak diubah. <a href="#" onclick="downloadWipTemplate(); return false;" style="color:var(--brand); font-weight:700;">Unduh template</a></div>
+    <div class="field"><label>File Excel</label><input type="file" id="impFile" accept=".xlsx,.xls" onchange="handleWipImportFile(event)"></div>
+    <div id="impPreview"></div>
+  `;
+  const foot = `<button class="btn btn-outline" onclick="closeModal()">Batal</button><button class="btn btn-primary" id="impConfirmBtn" onclick="confirmWipImport()" disabled>Simpan</button>`;
+  openModal('Import / Update Barang WIP dari Excel', body, foot, true);
+}
+// Harga dari sel Excel: angka dipakai apa adanya (boleh desimal, mis. 15454.55); teks gaya Indonesia
+// ("42.000" = 42000, "15.454,55" = 15454.55) dibaca dengan titik = ribuan, koma = desimal.
+function parseWipPrice(v){
+  if(typeof v === 'number') return isFinite(v) && v>=0 ? Math.round(v*100)/100 : 0;
+  let t = String(v||'').replace(/rp/ig,'').replace(/\s/g,'');
+  if(!t) return 0;
+  if(t.indexOf(',')!==-1) t = t.replace(/\./g,'').replace(',','.'); else t = t.replace(/\./g,'');
+  const n = parseFloat(t);
+  return isFinite(n) && n>=0 ? Math.round(n*100)/100 : 0;
+}
+function handleWipImportFile(e){
+  const file = e.target.files[0];
+  const err = document.getElementById('impError'), preview = document.getElementById('impPreview'), confirmBtn = document.getElementById('impConfirmBtn');
+  err.innerHTML=''; preview.innerHTML=''; confirmBtn.disabled = true;
+  if(!file) return;
+  const reader = new FileReader();
+  reader.onload = (ev)=>{
+    try{
+      const wb = XLSX.read(new Uint8Array(ev.target.result), {type:'array'});
+      const json = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], {defval:''});
+      if(json.length===0){ err.innerHTML = errBox('File kosong atau tidak bisa dibaca.'); return; }
+      const byKode = new Map();
+      state.items.forEach(i=>{ const k=(i.kode||'').trim().toLowerCase(); if(k) byKode.set(k, i); });
+      const isWip = i=>i.category==='WIP Kitchen' || i.category==='WIP Bar';
+      const claimedNames = new Map();   // nama (huruf kecil) -> kode baris file yang memakainya
+      const seenKodes = new Set();
+      const fmtRp = n=>'Rp' + fmtNum(n);
+      importRows = json.map(row=>{
+        const name = String(importNormField(row, ['nama barang','product name','name'])).trim();
+        const kode = String(importNormField(row, ['kode barang','product code','kode','sku'])).trim();
+        const catRaw = String(importNormField(row, ['kategori','category'])).trim().toLowerCase();
+        const uomRaw = String(importNormField(row, ['satuan','uom'])).trim();
+        const priceRawVal = importNormField(row, ['harga per satuan','harga','price','unit price']);
+        const priceBlank = String(priceRawVal).trim()==='';
+        let category = '';
+        if(catRaw==='wip kitchen' || catRaw==='kitchen') category = 'WIP Kitchen';
+        else if(catRaw==='wip bar' || catRaw==='bar') category = 'WIP Bar';
+        const out = { name, kode, category, uom: uomRaw, price: 0, reorderLevel: 0, valid:false, kind:'', reason:'' };
+        const lowKode = kode.toLowerCase();
+        if(!name && !kode){ out.reason = 'Baris kosong'; return out; }
+        if(kode && seenKodes.has(lowKode)){ out.reason = 'Kode dobel di file (dilewati)'; return out; }
+        const existing = kode ? byKode.get(lowKode) : null;
+        if(existing){
+          seenKodes.add(lowKode);
+          if(!isWip(existing)){ out.reason = 'Kode ini milik barang non-WIP — tidak diubah'; return out; }
+          if(category && category!==existing.category){ out.reason = 'Kategori tidak bisa diubah lewat import'; return out; }
+          const newName = name || existing.name;
+          const newUom = uomRaw || existing.uom;
+          const newPrice = priceBlank ? (Number(existing.lastPrice)||0) : parseWipPrice(priceRawVal);
+          const lowName = newName.toLowerCase();
+          if(state.items.some(i=>i.id!==existing.id && i.name.toLowerCase()===lowName)){ out.reason = 'Nama sudah dipakai barang lain'; return out; }
+          if(claimedNames.has(lowName) && claimedNames.get(lowName)!==lowKode){ out.reason = 'Nama sama dengan baris lain di file'; return out; }
+          claimedNames.set(lowName, lowKode);
+          const ch = [];
+          if(newName!==existing.name) ch.push('Nama: ' + existing.name + ' → ' + newName);
+          if(newUom!==existing.uom) ch.push('Satuan: ' + existing.uom + ' → ' + newUom);
+          if(Math.round(newPrice)!==Math.round(Number(existing.lastPrice)||0)) ch.push('Harga: ' + fmtRp(Number(existing.lastPrice)||0) + ' → ' + fmtRp(newPrice));
+          Object.assign(out, { name:newName, uom:newUom, price:newPrice, category:existing.category, kode:existing.kode, itemId:existing.id, kind:'update' });
+          if(!ch.length){ out.price = Number(existing.lastPrice)||0; out.reason = 'Tanpa perubahan'; return out; }
+          out.valid = true; out.reason = ch.join('; '); return out;
+        }
+        // Barang baru
+        if(!name){ out.reason = 'Nama kosong'; return out; }
+        if(!category && kode){ const pre = kode.slice(0,2).toUpperCase(); if(pre==='K-') category = 'WIP Kitchen'; else if(pre==='B-') category = 'WIP Bar'; }
+        if(!category){ out.reason = 'Kategori harus WIP Kitchen / WIP Bar'; return out; }
+        out.category = category;
+        if(kode){
+          const pre = kode.slice(0,2).toUpperCase();
+          if((category==='WIP Kitchen' && pre!=='K-') || (category==='WIP Bar' && pre!=='B-')){ out.reason = 'Kode harus berawalan ' + (category==='WIP Kitchen' ? 'K-' : 'B-') + ' untuk ' + category; return out; }
+          seenKodes.add(lowKode);
+        }
+        const lowName = name.toLowerCase();
+        if(state.items.some(i=>i.name.toLowerCase()===lowName)){ out.reason = 'Nama sudah ada — isi Kode Barang-nya kalau ingin mengubah barang itu'; return out; }
+        if(claimedNames.has(lowName)){ out.reason = 'Nama sama dengan baris lain di file'; return out; }
+        claimedNames.set(lowName, lowKode);
+        out.uom = uomRaw || 'kg';
+        out.price = priceBlank ? 0 : parseWipPrice(priceRawVal);
+        out.kind = 'new'; out.valid = true; out.reason = 'Barang WIP baru';
+        return out;
+      });
+      const nNew = importRows.filter(r=>r.valid && r.kind==='new').length;
+      const nUpd = importRows.filter(r=>r.valid && r.kind==='update').length;
+      const nSkip = importRows.length - nNew - nUpd;
+      const label = r=> r.valid ? (r.kind==='new' ? 'Baru' : 'Ubah') : '—';
+      preview.innerHTML = `<div class="lock-note"><b>${nNew}</b> barang baru · <b>${nUpd}</b> diperbarui · ${nSkip} dilewati (dari ${importRows.length} baris).</div>
+        <div class="table-scroll" style="max-height:300px; overflow-y:auto; border:1px solid var(--border); border-radius:8px;">
+          <table><thead><tr><th>Aksi</th><th>Kode</th><th>Nama</th><th>Kategori</th><th>Satuan</th><th class="num">Harga</th><th>Keterangan</th></tr></thead>
+          <tbody>${importRows.map(r=>`<tr ${!r.valid?'style="opacity:.5;"':''}><td><b>${label(r)}</b></td><td>${escapeHtml(r.kode||'otomatis')}</td><td>${escapeHtml(r.name||'—')}</td><td>${escapeHtml(r.category||'—')}</td><td>${escapeHtml(r.uom||'—')}</td><td class="num">${r.kind ? fmtNum(r.price) : '—'}</td><td>${escapeHtml(r.reason||'')}</td></tr>`).join('')}</tbody></table>
+        </div>`;
+      confirmBtn.disabled = (nNew+nUpd)===0;
+      confirmBtn.textContent = 'Simpan (' + nNew + ' baru, ' + nUpd + ' diubah)';
+    }catch(ex){ err.innerHTML = errBox('Gagal membaca file. Pastikan formatnya .xlsx atau .xls.'); }
+  };
+  reader.readAsArrayBuffer(file);
+}
+async function confirmWipImport(){
+  if(!canEditMaster(currentRole())) return;
+  const rows = importRows.filter(r=>r.valid);
+  if(rows.length===0) return;
+  const newRows = rows.filter(r=>r.kind==='new'), upRows = rows.filter(r=>r.kind==='update');
+  const btn = document.getElementById('impConfirmBtn'), err = document.getElementById('impError');
+  btn.disabled = true; btn.textContent = 'Menyimpan…';
+  showLoading('Menyimpan Barang WIP…');
+  const setTxt = t=>{ const el = document.getElementById('loadingText'); if(el) el.textContent = t; };
+  let addedN = 0, updatedN = 0;
+  try{
+    if(newRows.length){ const res = await actionBulkAddItems(newRows); addedN = res.added; }
+    let done = 0;
+    await runLimited(upRows.map(r=>async()=>{
+      const fresh = await db.doc('items/' + r.itemId).get();
+      if(!fresh || !fresh.exists) throw new Error('Barang ' + r.kode + ' tidak ditemukan lagi di sistem.');
+      const prev = fresh.data();
+      const upd = { name: r.name, uom: r.uom, lastPrice: r.price };
+      const oldPrice = Number(prev.lastPrice) || 0;
+      if(oldPrice !== r.price){
+        const log = Array.isArray(prev.priceLog) ? prev.priceLog.slice() : [];
+        log.push({ at: new Date().toISOString(), from: oldPrice, to: r.price, by: currentUserName || currentRole().name || null });
+        upd.priceLog = log.slice(-50);
+      }
+      await db.doc('items/' + r.itemId).update(upd);
+      updatedN++; done++; setTxt('Memperbarui barang WIP… ' + done + '/' + upRows.length);
+    }), 3);
+    hideLoading(); closeModal();
+    toast(addedN + ' barang WIP baru, ' + updatedN + ' diperbarui.');
+  }catch(e){
+    hideLoading();
+    err.innerHTML = errBox((e && e.message ? e.message : 'Import terhenti karena kesalahan.') + ' Yang sudah tersimpan (' + addedN + ' baru, ' + updatedN + ' diperbarui) tetap masuk. Aman mengulang dengan file yang sama: baris yang sudah sama akan dilewati.');
+    btn.disabled = false; btn.textContent = 'Coba Simpan Lagi';
+  }
+}
 function renderWipItemsMaster(){
   const role = currentRole();
   const editable = canEditMaster(role);
@@ -8660,6 +8873,8 @@ function renderWipItemsMaster(){
     <div class="lock-note">Barang WIP tidak memiliki stok/nilai di Inventory dan tidak masuk Stok Opname — halaman ini hanya untuk melihat &amp; mengubah data master (termasuk harga) barang WIP Kitchen dan WIP Bar.</div>
     <div class="action-row">
       ${canAdd ? `<button class="btn btn-primary" onclick="openAddItemModal('WIP Kitchen')">${ICONS.plus} Tambah Barang WIP</button>` : ''}
+      ${editable ? `<button class="btn btn-outline" onclick="openWipImportModal()">${ICONS.upload} Import Excel</button>` : ''}
+      ${editable ? `<button class="btn btn-outline" onclick="exportWipItemsExcel()">${ICONS.download} Export Excel</button>` : ''}
     </div>
     <div class="panel">
       <div class="panel-head"><h3>Barang WIP</h3><span class="hint">${filtersActive ? filtered.length + ' dari ' + totalWip : totalWip} barang WIP</span></div>
@@ -8730,6 +8945,168 @@ function setSupplierSearch(v){ state.supplierSearch = v; state.supplierPage = 1;
 function setSupplierStatus(v){ state.supplierStatus = v; state.supplierPage = 1; render(); }
 function setSupplierPage(p){ state.supplierPage = p; render(); }
 function resetSupplierFilters(){ state.supplierSearch=''; state.supplierStatus=''; state.supplierPage=1; render(); }
+function exportSuppliersExcel(){
+  if(!canEditSuppliers(currentRole())) return;
+  const rows = getFilteredSuppliers().map(x=>({
+    'Kode Supplier': x.kode || '',
+    'Nama Supplier': x.name || '',
+    'Contact Person': x.contact || '',
+    'No. Telepon': x.phone || '',
+    'Alamat': x.address || '',
+    'Bank': x.bank || '',
+    'No. Rekening': x.accountNumber || '',
+    'TOP': x.top || '',
+    'Status': x.status || 'Aktif',
+  }));
+  if(rows.length===0){ toast('Tidak ada supplier untuk diekspor.', true); return; }
+  if(!window.XLSXStyle){ toast('Library Excel belum siap termuat, coba lagi sebentar.', true); return; }
+  const COLS = 9;
+  const ws = XLSXStyle.utils.json_to_sheet(rows);
+  ws['!cols'] = [{wch:14},{wch:30},{wch:20},{wch:16},{wch:40},{wch:14},{wch:20},{wch:10},{wch:10}];
+  xlStyleRow(ws, 0, COLS, xlHeaderStyle());
+  xlStyleBody(ws, 1, rows.length+1, COLS, []);
+  const wb = XLSXStyle.utils.book_new();
+  XLSXStyle.utils.book_append_sheet(wb, ws, 'Supplier');
+  XLSXStyle.writeFile(wb, 'supplier-export.xlsx');
+}
+
+/* Import / update massal Supplier dari Excel. Dicocokkan lewat Kode Supplier: kode yang sudah ada = diperbarui,
+   kode baru/kosong = supplier baru. Sel yang dikosongkan = tidak diubah. Hanya Master & Receiving. */
+const SUP_IMPORT_FIELDS = [
+  ['name','Nama Supplier',['nama supplier','nama','supplier','name']],
+  ['contact','Contact Person',['contact person','contact','kontak']],
+  ['phone','No. Telepon',['no. telepon','no telepon','telepon','phone','no. telp','telp']],
+  ['address','Alamat',['alamat','address']],
+  ['bank','Bank',['bank']],
+  ['accountNumber','No. Rekening',['no. rekening','no rekening','rekening','account number']],
+  ['top','TOP',['top','term of payment']],
+];
+function downloadSupplierTemplate(){
+  if(!window.XLSXStyle){ toast('Library Excel belum siap termuat, coba lagi sebentar.', true); return; }
+  const wsData = [['Kode Supplier','Nama Supplier','Contact Person','No. Telepon','Alamat','Bank','No. Rekening','TOP','Status'], ['', 'cth. CV Sumber Rejeki','Budi','081234567890','Jl. Contoh No. 1','BCA','1234567890','COD','Aktif']];
+  const ws = XLSXStyle.utils.aoa_to_sheet(wsData);
+  ws['!cols'] = [{wch:14},{wch:30},{wch:20},{wch:16},{wch:40},{wch:14},{wch:20},{wch:10},{wch:10}];
+  xlStyleRow(ws, 0, 9, xlHeaderStyle());
+  xlStyleBody(ws, 1, wsData.length, 9, []);
+  const wb = XLSXStyle.utils.book_new();
+  XLSXStyle.utils.book_append_sheet(wb, ws, 'Supplier');
+  XLSXStyle.writeFile(wb, 'template-supplier.xlsx');
+}
+function openSupplierImportModal(){
+  if(!canEditMaster(currentRole())) return;
+  importRows = [];
+  const body = `
+    <div id="impError"></div>
+    <div class="lock-note"><b>Cara pakai:</b> klik Export Excel dulu, ubah di Excel, lalu import file itu. Baris dicocokkan lewat <b>Kode Supplier</b>: kode yang sudah ada = data supplier diperbarui; kode baru atau kosong = supplier baru (kode otomatis SUP-xxx kalau kosong; Nama Supplier wajib). Sel yang dikosongkan = tidak diubah. Status: Aktif / Nonaktif. Supaya angka 0 di depan tidak hilang, format kolom No. Telepon dan No. Rekening sebagai <b>Teks</b> di Excel. <a href="#" onclick="downloadSupplierTemplate(); return false;" style="color:var(--brand); font-weight:700;">Unduh template</a></div>
+    <div class="field"><label>File Excel</label><input type="file" id="impFile" accept=".xlsx,.xls" onchange="handleSupplierImportFile(event)"></div>
+    <div id="impPreview"></div>
+  `;
+  const foot = `<button class="btn btn-outline" onclick="closeModal()">Batal</button><button class="btn btn-primary" id="impConfirmBtn" onclick="confirmSupplierImport()" disabled>Simpan</button>`;
+  openModal('Import / Update Supplier dari Excel', body, foot, true);
+}
+function supCellText(v){ return typeof v === 'number' ? String(Math.round(v)) : String(v==null?'':v).trim(); }
+function handleSupplierImportFile(e){
+  const file = e.target.files[0];
+  const err = document.getElementById('impError'), preview = document.getElementById('impPreview'), confirmBtn = document.getElementById('impConfirmBtn');
+  err.innerHTML=''; preview.innerHTML=''; confirmBtn.disabled = true;
+  if(!file) return;
+  const reader = new FileReader();
+  reader.onload = (ev)=>{
+    try{
+      const wb = XLSX.read(new Uint8Array(ev.target.result), {type:'array'});
+      const json = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], {defval:''});
+      if(json.length===0){ err.innerHTML = errBox('File kosong atau tidak bisa dibaca.'); return; }
+      const sups = state.suppliers || [];
+      const byKode = new Map(); sups.forEach(x=>{ const k=(x.kode||'').trim().toLowerCase(); if(k) byKode.set(k, x); });
+      const claimedNames = new Map(), seenKodes = new Set();
+      importRows = json.map(row=>{
+        const kode = supCellText(importNormField(row, ['kode supplier','kode','code']));
+        const statusRaw = supCellText(importNormField(row, ['status'])).toLowerCase();
+        const vals = {}; SUP_IMPORT_FIELDS.forEach(([k,,keys])=>{ vals[k] = supCellText(importNormField(row, keys)); });
+        const out = { kode, ...vals, status:'', valid:false, kind:'', reason:'' };
+        const lowKode = kode.toLowerCase();
+        if(!kode && !vals.name){ out.reason = 'Baris kosong'; return out; }
+        let status = '';
+        if(statusRaw){
+          if(statusRaw==='aktif') status = 'Aktif'; else if(statusRaw==='nonaktif') status = 'Nonaktif';
+          else { out.reason = 'Status harus Aktif atau Nonaktif'; return out; }
+        }
+        if(kode && seenKodes.has(lowKode)){ out.reason = 'Kode dobel di file (dilewati)'; return out; }
+        if(kode) seenKodes.add(lowKode);
+        const existing = kode ? byKode.get(lowKode) : null;
+        if(existing){
+          const merged = {}; const ch = [];
+          SUP_IMPORT_FIELDS.forEach(([k,label])=>{
+            const nv = vals[k]!=='' ? vals[k] : (existing[k]||'');
+            merged[k] = nv;
+            if(nv !== (existing[k]||'')) ch.push(label + ': ' + ((existing[k]||'')||'—') + ' → ' + nv);
+          });
+          const newStatus = status || existing.status || 'Aktif';
+          merged.status = newStatus;
+          if(newStatus !== (existing.status||'Aktif')) ch.push('Status: ' + (existing.status||'Aktif') + ' → ' + newStatus);
+          const lowName = merged.name.toLowerCase();
+          if(sups.some(x=>x.id!==existing.id && (x.name||'').toLowerCase()===lowName)){ out.reason = 'Nama sudah dipakai supplier lain'; return out; }
+          if(claimedNames.has(lowName) && claimedNames.get(lowName)!==lowKode){ out.reason = 'Nama sama dengan baris lain di file'; return out; }
+          claimedNames.set(lowName, lowKode);
+          Object.assign(out, merged, { kode: existing.kode, supplierId: existing.id, kind:'update' });
+          if(!ch.length){ out.reason = 'Tanpa perubahan'; return out; }
+          out.valid = true; out.reason = ch.join('; '); return out;
+        }
+        if(!vals.name){ out.reason = 'Nama Supplier kosong'; return out; }
+        const lowName = vals.name.toLowerCase();
+        if(sups.some(x=>(x.name||'').toLowerCase()===lowName)){ out.reason = 'Nama sudah ada — isi Kode Supplier-nya kalau ingin mengubah supplier itu'; return out; }
+        if(claimedNames.has(lowName)){ out.reason = 'Nama sama dengan baris lain di file'; return out; }
+        claimedNames.set(lowName, lowKode);
+        out.status = status || 'Aktif'; out.kind = 'new'; out.valid = true; out.reason = 'Supplier baru';
+        return out;
+      });
+      const nNew = importRows.filter(r=>r.valid && r.kind==='new').length;
+      const nUpd = importRows.filter(r=>r.valid && r.kind==='update').length;
+      const nSkip = importRows.length - nNew - nUpd;
+      preview.innerHTML = `<div class="lock-note"><b>${nNew}</b> supplier baru · <b>${nUpd}</b> diperbarui · ${nSkip} dilewati (dari ${importRows.length} baris).</div>
+        <div class="table-scroll" style="max-height:300px; overflow-y:auto; border:1px solid var(--border); border-radius:8px;">
+          <table><thead><tr><th>Aksi</th><th>Kode</th><th>Nama</th><th>Telepon</th><th>Bank / Rekening</th><th>TOP</th><th>Status</th><th>Keterangan</th></tr></thead>
+          <tbody>${importRows.map(r=>`<tr ${!r.valid?'style="opacity:.5;"':''}><td><b>${r.valid ? (r.kind==='new' ? 'Baru' : 'Ubah') : '—'}</b></td><td>${escapeHtml(r.kode||'otomatis')}</td><td>${escapeHtml(r.name||'—')}</td><td>${escapeHtml(r.phone||'—')}</td><td>${escapeHtml(((r.bank||'') + ' ' + (r.accountNumber||'')).trim()||'—')}</td><td>${escapeHtml(r.top||'—')}</td><td>${escapeHtml(r.status||'—')}</td><td>${escapeHtml(r.reason||'')}</td></tr>`).join('')}</tbody></table>
+        </div>`;
+      confirmBtn.disabled = (nNew+nUpd)===0;
+      confirmBtn.textContent = 'Simpan (' + nNew + ' baru, ' + nUpd + ' diubah)';
+    }catch(ex){ err.innerHTML = errBox('Gagal membaca file. Pastikan formatnya .xlsx atau .xls.'); }
+  };
+  reader.readAsArrayBuffer(file);
+}
+async function confirmSupplierImport(){
+  if(!canEditMaster(currentRole())) return;
+  const rows = importRows.filter(r=>r.valid);
+  if(rows.length===0) return;
+  const newRows = rows.filter(r=>r.kind==='new'), upRows = rows.filter(r=>r.kind==='update');
+  const btn = document.getElementById('impConfirmBtn'), err = document.getElementById('impError');
+  btn.disabled = true; btn.textContent = 'Menyimpan…';
+  showLoading('Menyimpan supplier…');
+  const setTxt = t=>{ const el = document.getElementById('loadingText'); if(el) el.textContent = t; };
+  let addedN = 0, updatedN = 0;
+  try{
+    if(!state.suppliers) state.suppliers = [];
+    for(const r of newRows){
+      const kode = r.kode || nextSupplierCode();
+      if(state.suppliers.some(x=>(x.kode||'').toLowerCase()===kode.toLowerCase())) throw new Error('Kode ' + kode + ' sudah dipakai supplier lain.');
+      const doc = { kode, name:r.name, contact:r.contact, phone:r.phone, address:r.address, bank:r.bank, accountNumber:r.accountNumber, top:r.top, status:r.status };
+      const ref = await db.collection('suppliers').add({ ...doc, createdAt: new Date().toISOString() });
+      state.suppliers.push({ id: ref.id, ...doc });
+      addedN++; setTxt('Menyimpan supplier… ' + addedN + '/' + newRows.length);
+    }
+    let done = 0;
+    await runLimited(upRows.map(r=>async()=>{
+      await db.doc('suppliers/' + r.supplierId).update({ name:r.name, contact:r.contact, phone:r.phone, address:r.address, bank:r.bank, accountNumber:r.accountNumber, top:r.top, status:r.status });
+      updatedN++; done++; setTxt('Memperbarui supplier… ' + done + '/' + upRows.length);
+    }), 3);
+    hideLoading(); closeModal();
+    toast(addedN + ' supplier baru, ' + updatedN + ' diperbarui.');
+  }catch(e){
+    hideLoading();
+    err.innerHTML = errBox((e && e.message ? e.message : 'Import terhenti karena kesalahan.') + ' Yang sudah tersimpan (' + addedN + ' baru, ' + updatedN + ' diperbarui) tetap masuk. Aman mengulang dengan file yang sama: baris yang sudah masuk akan dilewati.');
+    btn.disabled = false; btn.textContent = 'Simpan';
+  }
+}
 function renderSuppliers(){
   const role = currentRole();
   const editable = canEditSuppliers(role);
@@ -8741,7 +9118,7 @@ function renderSuppliers(){
   if(state.supplierPage < 1) state.supplierPage = 1;
   const pageRows = filtered.slice((state.supplierPage-1)*pageSize, (state.supplierPage-1)*pageSize + pageSize);
   document.getElementById('content').innerHTML = `
-    <div class="action-row">${editable ? `<button class="btn btn-primary" onclick="openSupplierModal()">${ICONS.plus} Tambah Supplier</button>` : ''}</div>
+    <div class="action-row">${editable ? `<button class="btn btn-primary" onclick="openSupplierModal()">${ICONS.plus} Tambah Supplier</button>${canEditMaster(role) ? `<button class="btn btn-outline" onclick="openSupplierImportModal()">${ICONS.upload} Import Excel</button>` : ''}<button class="btn btn-outline" onclick="exportSuppliersExcel()">${ICONS.download} Export Excel</button>` : ''}</div>
     <div class="panel">
       <div class="panel-head"><h3>Supplier</h3><span class="hint">${filtersActive ? filtered.length + ' dari ' + (state.suppliers||[]).length : (state.suppliers||[]).length} supplier</span></div>
       <div class="filter-row">
