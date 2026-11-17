@@ -2549,7 +2549,29 @@ async function nextDocNumber(prefix){
   const rows = type ? (await db.collection('transactions').where('type','==',type).get()).docs.map(d=>d.data()) : state.transactions;
   let max = 0;
   rows.forEach(t=>{ if((t.docNumber||'').indexOf(prefix+'-')!==0) return; const n = parseInt((t.docNumber||'').split('-')[1], 10); if(!isNaN(n) && n>max) max = n; });
-  return prefix + '-' + String(max+1).padStart(6,'0');
+  /* Nomor = terakhir + 1 saja TIDAK aman kalau dua orang menyimpan hampir bersamaan: keduanya membaca nomor
+     terakhir yang sama lalu mendapat nomor yang sama, dan tampilan menggabungkan barang dari dua dokumen
+     (mis. barang supplier B ikut tampil di penerimaan supplier A). Karena itu nomor "dipesan" dulu lewat kunci
+     atomik per nomor (db.doc(...).acquire, sama seperti kunci stok): hanya satu penyimpan yang berhasil memegang
+     nomor itu; yang kalah otomatis mencoba nomor berikutnya. Holder dibuat unik per panggilan supaya dua
+     penyimpanan di tab/perangkat yang sama pun tidak berbagi nomor. Kunci berlaku 30 menit -- cukup sampai baris
+     dokumen tertulis dan ikut terbaca di perhitungan nomor terakhir. Kalau penyimpanan gagal dan dibatalkan,
+     nomornya terlewat (ada celah nomor), itu aman. */
+  let n = max + 1;
+  const holder = (typeof SESSION_ID !== 'undefined' ? SESSION_ID : 's') + '-' + Math.random().toString(36).slice(2, 10);
+  for(let tries=0; tries<60; tries++){
+    const code = prefix + '-' + String(n).padStart(6,'0');
+    let got;
+    try{
+      const r = await db.doc('docClaims/' + code).acquire({ holder, ttlMs: 30*60*1000 });
+      got = !!(r && r.acquired);
+    }catch(e){
+      return code;   // kunci tidak tersedia di lingkungan ini: perilaku lama
+    }
+    if(got) return code;
+    n++;
+  }
+  throw new Error('Gagal mengambil nomor dokumen ' + prefix + ' (terlalu banyak penyimpanan bersamaan). Coba lagi sebentar.');
 }
 
 /* --- Penerimaan Barang (multi-item document) --- */
