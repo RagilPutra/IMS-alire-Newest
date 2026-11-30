@@ -4129,6 +4129,41 @@ function getLowStockRows(){
   return rows;
 }
 
+/* Kartu "Barang Masuk" di dashboard membandingkan bulan ini vs bulan lalu. state.receivingTransactions hanya memuat
+   5.000 baris penerimaan TERBARU; kalau jendela itu tidak sampai ke awal bulan lalu, baris yang lebih tua (mis. tanggal
+   1-4 bulan lalu) tidak ikut terhitung dan angka "bulan lalu" kurang. Baris yang lebih tua dari jendela tidak berubah
+   dengan sendirinya, jadi cukup diambil sekali dari database (cache 5 menit) lalu digabung dengan jendela terbaru. */
+let _dashRecv = { key:'', lines:null, at:0, loading:false, error:false };
+function dashReceivingLines(startLast){
+  const rt = state.receivingTransactions;
+  if(rt.length < 5000) return { lines: rt, complete: true };
+  let oldest = ''; rt.forEach(t=>{ if(t.createdAt && (!oldest || t.createdAt < oldest)) oldest = t.createdAt; });
+  const startIso = startLast.toISOString();
+  if(!oldest || oldest <= startIso) return { lines: rt, complete: true };
+  const key = startIso + '|' + oldest;
+  const same = _dashRecv.key === key;
+  const fresh = same && _dashRecv.lines && (Date.now() - _dashRecv.at) < 300000;
+  const backoff = same && _dashRecv.error && (Date.now() - _dashRecv.at) < 60000;
+  if(!fresh && !backoff && !(same && _dashRecv.loading)) setTimeout(()=>loadDashReceivingOlder(startIso, oldest, key), 0);
+  if(same && _dashRecv.lines){
+    const ids = new Set(rt.map(t=>t.id));
+    return { lines: rt.concat(_dashRecv.lines.filter(t=>!ids.has(t.id))), complete: true };
+  }
+  return { lines: rt, complete: false };
+}
+async function loadDashReceivingOlder(startIso, oldest, key){
+  const same = _dashRecv.key === key;
+  _dashRecv = { key, lines: same ? _dashRecv.lines : null, at: same ? _dashRecv.at : 0, loading: true, error: false };
+  try{
+    const snap = await db.collection('transactions').where('type','==','in').where('createdAt','>=', startIso).where('createdAt','<=', oldest).limit(REPORT_MASUK_RANGE_CAP).get();
+    const lines = ((snap && snap.docs) || []).map(d=>({id:d.id, ...d.data()}));
+    _dashRecv = { key, lines, at: Date.now(), loading:false, error:false };
+  }catch(e){
+    _dashRecv = { key, lines: null, at: Date.now(), loading:false, error:true };
+  }
+  if(state.view==='dashboard') render();
+}
+
 function renderDashboard(){
   const role = currentRole();
   if(role.kind==='kitchen_leader'){ renderKitchenLeaderDashboard(); return; }
@@ -4142,8 +4177,10 @@ function renderDashboard(){
   const now = new Date();
   const startOfThisMonth = new Date(now.getFullYear(), now.getMonth(), 1);
   const startOfLastMonth = new Date(now.getFullYear(), now.getMonth()-1, 1);
-  const receivingThisMonthDocs = new Set(state.receivingTransactions.filter(t=>t.type==='in' && new Date(t.createdAt) >= startOfThisMonth).map(t=>t.docNumber)).size;
-  const receivingLastMonthDocs = new Set(state.receivingTransactions.filter(t=>t.type==='in' && new Date(t.createdAt) >= startOfLastMonth && new Date(t.createdAt) < startOfThisMonth).map(t=>t.docNumber)).size;
+  const recvSrc = dashReceivingLines(startOfLastMonth);
+  const recvLines = recvSrc.lines;
+  const receivingThisMonthDocs = new Set(recvLines.filter(t=>t.type==='in' && new Date(t.createdAt) >= startOfThisMonth).map(t=>t.docNumber)).size;
+  const receivingLastMonthDocs = new Set(recvLines.filter(t=>t.type==='in' && new Date(t.createdAt) >= startOfLastMonth && new Date(t.createdAt) < startOfThisMonth).map(t=>t.docNumber)).size;
   /* Value-based comparison (not just transaction count): this month's total
      Rp received so far vs last month's Rp up to the SAME day-of-month, which
      is the fair "running rate" comparison -- and a projection of where this
@@ -4151,9 +4188,9 @@ function renderDashboard(){
      meaningful before the month has actually finished. */
   const dayOfMonth = now.getDate();
   const startOfLastMonthSameDay = new Date(now.getFullYear(), now.getMonth()-1, dayOfMonth+1); // exclusive end, for a fair same-day-of-month comparison
-  const receivingValueThisMonth = state.receivingTransactions.filter(t=>t.type==='in' && new Date(t.createdAt) >= startOfThisMonth).reduce((s,t)=>s+(t.totalValue||0),0);
-  const receivingValueLastMonth = state.receivingTransactions.filter(t=>t.type==='in' && new Date(t.createdAt) >= startOfLastMonth && new Date(t.createdAt) < startOfThisMonth).reduce((s,t)=>s+(t.totalValue||0),0);
-  const receivingValueLastMonthToSameDay = state.receivingTransactions.filter(t=>t.type==='in' && new Date(t.createdAt) >= startOfLastMonth && new Date(t.createdAt) < startOfLastMonthSameDay).reduce((s,t)=>s+(t.totalValue||0),0);
+  const receivingValueThisMonth = recvLines.filter(t=>t.type==='in' && new Date(t.createdAt) >= startOfThisMonth).reduce((s,t)=>s+(t.totalValue||0),0);
+  const receivingValueLastMonth = recvLines.filter(t=>t.type==='in' && new Date(t.createdAt) >= startOfLastMonth && new Date(t.createdAt) < startOfThisMonth).reduce((s,t)=>s+(t.totalValue||0),0);
+  const receivingValueLastMonthToSameDay = recvLines.filter(t=>t.type==='in' && new Date(t.createdAt) >= startOfLastMonth && new Date(t.createdAt) < startOfLastMonthSameDay).reduce((s,t)=>s+(t.totalValue||0),0);
   /* Simple, single comparison: this month's Rupiah received so far vs
      last month's Rupiah received in that same 1..dayOfMonth window (an
      apples-to-apples period, not the confusing "run rate" projection this
@@ -4225,8 +4262,8 @@ function renderDashboard(){
       <div class="kpi-cell">
         <div class="kpi-head"><div class="kpi-icon">${ICONS.inflow}</div><div class="kpi-label">Barang Masuk</div></div>
         <div class="kpi-value">${fmtIDR(receivingValueThisMonth)}</div>
-        <div class="kpi-note">${receivingThisMonthDocs} transaksi bulan ini · bulan lalu ${fmtIDR(receivingValueLastMonth)} (${receivingLastMonthDocs} transaksi)</div>
-        ${receivingCompareHtml}
+        <div class="kpi-note">${receivingThisMonthDocs} transaksi bulan ini · bulan lalu ${fmtIDR(receivingValueLastMonth)} (${receivingLastMonthDocs} transaksi)${recvSrc.complete ? '' : ' · <i>memuat data bulan lalu secara lengkap…</i>'}</div>
+        ${recvSrc.complete ? receivingCompareHtml : ''}
       </div>
     </div>
     <div class="action-row">${actions}</div>
