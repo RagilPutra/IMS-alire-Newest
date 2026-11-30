@@ -1665,7 +1665,7 @@ const state = {
   srTab: 'menunggu', srPage: 1, srPageSize: 50, srSearch: '', srDateFrom: '', srDateTo: '',
   wipTab: 'menunggu', wipPage: 1, wipPageSize: 50, wipSearch: '', wipDateFrom: '', wipDateTo: '',
   reportMasukLocation: '', reportMasukSupplier: '', reportMasukCategories: [], reportMasukPage: 1, reportMasukPageSize: 50, reportMasukSearch: '', reportMasukDateFrom: '', reportMasukDateTo: '',
-  reportKeluarRange: null, reportKeluarLocation: '', reportKeluarPage: 1, reportKeluarPageSize: 50, reportKeluarSearch: '', reportKeluarDateFrom: '', reportKeluarDateTo: '',
+  reportKeluarRange: null, reportMasukRange: null, reportKeluarLocation: '', reportKeluarPage: 1, reportKeluarPageSize: 50, reportKeluarSearch: '', reportKeluarDateFrom: '', reportKeluarDateTo: '',
   reportWipPage: 1, reportWipPageSize: 50, reportWipSearch: '', reportWipDateFrom: '', reportWipDateTo: '',
   receivingSearch: '', receivingDateFrom: '', receivingDateTo: '', receivingPage: 1, receivingPageSize: 50,
   transfersSearch: '', transfersDateFrom: '', transfersDateTo: '', transfersPage: 1, transfersPageSize: 50,
@@ -2707,7 +2707,7 @@ async function actionReceivingDocImpl(payload){
    applied, so if this throws partway through, re-open the document to see
    exactly what did and didn't go through before retrying. */
 async function actionEditReceivingDoc(docNumber, payload){
-  const existingLines = sortLinesByIndex(state.receivingTransactions.filter(t=>t.type==='in' && t.docNumber===docNumber));
+  const existingLines = sortLinesByIndex(receivingDocLines(docNumber));
   if(existingLines.length===0) throw new Error('Penerimaan tidak ditemukan.');
   const first = existingLines[0];
   // Defensive re-check (openReceivingModal already gated opening the form on
@@ -2787,7 +2787,7 @@ async function actionEditReceivingDoc(docNumber, payload){
 }
 
 function confirmDeleteReceiving(docNumber){
-  const lines = state.receivingTransactions.filter(t=>t.type==='in' && t.docNumber===docNumber);
+  const lines = receivingDocLines(docNumber);
   if(lines.length===0) return;
   const role = currentRole();
   if(!canEditReceivingDoc(role, lines[0])){
@@ -2797,7 +2797,7 @@ function confirmDeleteReceiving(docNumber){
   openConfirm('Hapus Penerimaan', `Hapus Penerimaan ${docNumber}? Stok yang sudah masuk dari dokumen ini akan dikurangi kembali. Tindakan ini tidak bisa dibatalkan.`, ()=>actionDeleteReceiving(docNumber), 'Hapus', true);
 }
 async function actionDeleteReceiving(docNumber){
-  const lines = state.receivingTransactions.filter(t=>t.type==='in' && t.docNumber===docNumber);
+  const lines = receivingDocLines(docNumber);
   if(lines.length===0) return;
   const role = currentRole();
   if(!canEditReceivingDoc(role, lines[0])){
@@ -7622,7 +7622,7 @@ function renderWipRequests(){
   `;
 }
 function openReceivingDetail(docNumber){
-  const lines = sortLinesByIndex(state.receivingTransactions.filter(t=>t.type==='in' && t.docNumber===docNumber));
+  const lines = sortLinesByIndex(receivingDocLines(docNumber));
   if(lines.length===0) return;
   const first = lines[0];
   const subtotal = lines.reduce((s,l)=>s+(l.totalValue||0),0);
@@ -7679,7 +7679,7 @@ async function submitReceivingAttachment(docNumber, inputEl){
   showLoading('Mengunggah lampiran…');
   try{
     const result = await assetsCap.upload(file, {type:'application/pdf'});
-    const lines = state.receivingTransactions.filter(t=>t.type==='in' && t.docNumber===docNumber);
+    const lines = receivingDocLines(docNumber);
     for(const line of lines){
       await db.doc('transactions/'+line.id).update({attachmentId: result.id});
     }
@@ -8261,6 +8261,7 @@ async function submitOpname(warehouseId){
    unrelated activity has pushed it out of the shared cache. */
 let _drawerHistoryItemId = null;
 let _drawerHistoryRows = null;
+let _drawerPriceReceipts = null;   // semua penerimaan ('in') barang yang drawernya terbuka, untuk riwayat harga
 let _drawerHistoryLoading = false;
 let _lastDrawerItemId = null; // keys the scroll-position preservation in renderDrawer()
 /* Master items created by the Oct-2026 merge ("peleburan") carry item.mergeInfo.from =
@@ -8276,11 +8277,16 @@ async function loadDrawerFullHistory(itemId){
   try{
     const it = itemById(itemId);
     const ids = it ? itemHistoryIds(it) : [itemId];
-    const snaps = await Promise.all(ids.map(id => db.collection('transactions').where('itemId','==',id).orderBy('createdAt','desc').limit(100).get()));
-    const rows = [].concat(...snaps.map(snap => snap.docs.map(d=>({id:d.id, ...d.data()}))))
+    // Ambil SEMUA baris barang ini (maks 2.000 per id), bukan hanya 100: riwayat HARGA butuh semua penerimaan
+    // barang itu, termasuk yang sudah di luar jendela 5.000 baris penerimaan terbaru. Daftar aktivitas di drawer
+    // tetap hanya menampilkan 100 terbaru.
+    const snaps = await Promise.all(ids.map(id => db.collection('transactions').where('itemId','==',id).orderBy('createdAt','desc').limit(2000).get()));
+    const allRows = [].concat(...snaps.map(snap => snap.docs.map(d=>({id:d.id, ...d.data()}))));
+    const rows = allRows
       .filter(t=>['in','transfer','opname','adjustment'].includes(t.type))
       .sort((a,b)=> new Date(b.createdAt) - new Date(a.createdAt)).slice(0,100);
     if(_drawerHistoryItemId !== itemId) return; // drawer moved on to another item meanwhile
+    _drawerPriceReceipts = allRows.filter(t=>t.type==='in');
     _drawerHistoryRows = rows;
   }catch(e){
     if(_drawerHistoryItemId !== itemId) return;
@@ -8297,6 +8303,7 @@ function openItemDrawer(itemId){
   if(_drawerHistoryItemId !== itemId){
     _drawerHistoryItemId = itemId;
     _drawerHistoryRows = null;
+    _drawerPriceReceipts = null;
     loadDrawerFullHistory(itemId);
   }
   renderDrawer();
@@ -8310,7 +8317,12 @@ function closeDrawer(){
   _lastDrawerItemId = null; // so reopening the same item later starts scrolled to top, not restored
 }
 function getPriceHistory(itemId){
-  const receipts = state.receivingTransactions.filter(t=>t.type==='in' && t.itemId===itemId && t.price>0).slice().sort((a,b)=> new Date(a.createdAt) - new Date(b.createdAt));
+  // Sumber: jendela 5.000 penerimaan terbaru + (kalau drawer barang ini sudah memuat) semua penerimaan barang ini
+  // dari database, digabung per id supaya penerimaan lama yang sudah di luar jendela tetap ikut.
+  const byId = new Map();
+  state.receivingTransactions.forEach(t=>{ if(t.type==='in' && t.itemId===itemId) byId.set(t.id, t); });
+  if(_drawerHistoryItemId===itemId && _drawerPriceReceipts) _drawerPriceReceipts.forEach(t=>{ if(t.itemId===itemId && !byId.has(t.id)) byId.set(t.id, t); });
+  const receipts = [...byId.values()].filter(t=>t.price>0).sort((a,b)=> new Date(a.createdAt) - new Date(b.createdAt));
   const history = [];
   let lastPrice = null;
   receipts.forEach(t=>{
@@ -9194,12 +9206,22 @@ function openSupplierDetail(supplierId){
       <div class="field"><label>No. Rekening</label><div class="cell-title">${escapeHtml(s.accountNumber||'—')}</div></div>
     </div>
     <div class="field"><label>TOP (Term of Payment)</label><div class="cell-title">${escapeHtml(s.top||'—')}</div></div>
-    <div class="lock-note" style="margin:14px 0 0;">${docs.length} dokumen penerimaan tercatat dari supplier ini${docs.length?' · total ' + fmtIDR(totalValue):''}.</div>
+    <div class="lock-note" id="supDocsNote" style="margin:14px 0 0;">${docs.length} dokumen penerimaan tercatat dari supplier ini${docs.length?' · total ' + fmtIDR(totalValue):''}.${(state.receivingTransactions||[]).length>=5000 ? ' Menghitung riwayat lengkap…' : ''}</div>
   `;
   const foot = editable
     ? `<button class="btn btn-outline" onclick="closeModal()">Tutup</button><button class="btn btn-primary" onclick="closeModal(); openSupplierModal('${s.id}')">Edit</button>`
     : `<button class="btn btn-outline" onclick="closeModal()">Tutup</button>`;
   openModal(s.name, body, foot);
+  // Jendela 5.000 baris penerimaan terbaru bisa belum mencakup semua riwayat supplier ini -> hitung dari database.
+  if((state.receivingTransactions||[]).length>=5000){
+    db.collection('transactions').where('supplierId','==',s.id).get().then(snap=>{
+      const lines = snap.docs.map(d=>({id:d.id, ...d.data()})).filter(t=>t.type==='in');
+      const ds = groupByDocNumber(lines);
+      const tv = ds.reduce((sum,d)=>sum + d.lines.reduce((s2,l)=>s2+(l.totalValue||0),0), 0);
+      const el = document.getElementById('supDocsNote');
+      if(el) el.textContent = ds.length + ' dokumen penerimaan tercatat dari supplier ini' + (ds.length ? ' · total ' + fmtIDR(tv) : '') + '.';
+    }).catch(()=>{ const el = document.getElementById('supDocsNote'); if(el) el.textContent = docs.length + ' dokumen penerimaan terbaru tercatat (riwayat lengkap gagal dimuat).'; });
+  }
 }
 function openSupplierModal(supplierId){
   const s = supplierId ? (state.suppliers||[]).find(x=>x.id===supplierId) : null;
@@ -10740,6 +10762,50 @@ function renderReportOpname(){
 /* =========================================================
    LAPORAN BARANG MASUK
 ========================================================= */
+/* Laporan Barang Masuk dengan rentang tanggal: baris penerimaan ('in') ditarik LANGSUNG dari database sesuai rentang,
+   bukan dari jendela 5.000 baris terbaru (state.receivingTransactions). Tanpa ini, begitu jumlah baris penerimaan
+   melewati 5.000 (Oktober saja ±2.800 baris), tanggal-tanggal awal hilang dari laporan walau datanya masih ada.
+   Di-cache per rentang, dimuat ulang paling cepat tiap 30 detik. */
+const REPORT_MASUK_RANGE_CAP = 20000;
+function reportMasukRangeKey(){ return (state.reportMasukDateFrom||'') + '|' + (state.reportMasukDateTo||''); }
+async function loadReportMasukRange(){
+  const key = reportMasukRangeKey();
+  const cur = state.reportMasukRange;
+  if(cur && cur.loading) return;
+  state.reportMasukRange = { key, lines: (cur && cur.key===key) ? cur.lines : null, loading: true, at: cur && cur.key===key ? cur.at : 0, truncated: false };
+  try{
+    let q = db.collection('transactions').where('type','==','in');
+    if(state.reportMasukDateFrom){ const f = new Date(state.reportMasukDateFrom); f.setHours(0,0,0,0); q = q.where('createdAt','>=', f.toISOString()); }
+    if(state.reportMasukDateTo){ const t = new Date(state.reportMasukDateTo); t.setHours(23,59,59,999); q = q.where('createdAt','<=', t.toISOString()); }
+    const snap = await q.limit(REPORT_MASUK_RANGE_CAP).get();
+    const lines = ((snap && snap.docs) || []).map(d=>({id:d.id, ...d.data()}));
+    if(reportMasukRangeKey() === key){
+      state.reportMasukRange = { key, lines, loading:false, at: Date.now(), truncated: lines.length >= REPORT_MASUK_RANGE_CAP };
+    } else { state.reportMasukRange = null; }
+  }catch(e){
+    state.reportMasukRange = { key, lines: (cur && cur.key===key) ? cur.lines : [], loading:false, at: Date.now(), error:true, truncated:false };
+    toast('Gagal memuat data penerimaan untuk rentang tanggal ini.', true);
+  }
+  if(state.view==='report-masuk') render();
+}
+function reportMasukBase(){
+  const hasRange = !!(state.reportMasukDateFrom || state.reportMasukDateTo);
+  if(!hasRange){
+    const all = state.receivingTransactions.filter(t=>t.type==='in');
+    return { lines: all, loading:false, truncated: state.receivingTransactions.length >= 5000, ranged:false };
+  }
+  const r = state.reportMasukRange;
+  const fresh = r && r.key===reportMasukRangeKey() && !r.loading && (Date.now() - r.at) < 30000;
+  if(!fresh && !(r && r.loading)) setTimeout(loadReportMasukRange, 0);
+  const ready = r && r.key===reportMasukRangeKey() && r.lines;
+  return { lines: ready ? r.lines.filter(t=>t.type==='in') : [], loading: !ready, truncated: !!(ready && r.truncated), ranged:true };
+}
+// Baris sebuah dokumen penerimaan: dari jendela terbaru, atau (kalau dokumennya lebih lama) dari hasil rentang laporan.
+function receivingDocLines(docNumber){
+  let l = state.receivingTransactions.filter(t=>t.type==='in' && t.docNumber===docNumber);
+  if(l.length===0 && state.reportMasukRange && state.reportMasukRange.lines) l = state.reportMasukRange.lines.filter(t=>t.type==='in' && t.docNumber===docNumber);
+  return l;
+}
 function setReportMasukLocation(v){ state.reportMasukLocation = v; state.reportMasukPage=1; render(); }
 function setReportMasukSupplier(v){ state.reportMasukSupplier = v; state.reportMasukPage=1; render(); }
 function setReportMasukPage(p){ state.reportMasukPage = p; render(); }
@@ -10748,7 +10814,8 @@ function setReportMasukDateFrom(v){ state.reportMasukDateFrom = v; state.reportM
 function setReportMasukDateTo(v){ state.reportMasukDateTo = v; state.reportMasukPage=1; render(); }
 function resetReportMasukFilters(){ state.reportMasukSearch=''; state.reportMasukDateFrom=''; state.reportMasukDateTo=''; state.reportMasukLocation=''; state.reportMasukSupplier=''; state.reportMasukCategories=[]; state.reportMasukPage=1; render(); }
 function renderReportMasuk(){
-  let docs = groupByDocNumber(state.receivingTransactions.filter(t=>t.type==='in'));
+  const base = reportMasukBase();
+  let docs = groupByDocNumber(base.lines);
   if(state.reportMasukLocation) docs = docs.filter(d=>d.lines.some(l=>l.toWarehouseId===state.reportMasukLocation));
   if(state.reportMasukSupplier) docs = docs.filter(d=>d.lines[0].supplierId===state.reportMasukSupplier);
   if(state.reportMasukCategories.length) docs = docs.filter(d=>d.lines.some(l=>{ const it=itemById(l.itemId); return it && state.reportMasukCategories.includes(it.category); }));
@@ -10775,11 +10842,14 @@ function renderReportMasuk(){
       <div class="filter-row">
         ${searchDateFilterHtml({placeholder:'Cari No. Penerimaan, barang, atau supplier…', search:state.reportMasukSearch, dateFrom:state.reportMasukDateFrom, dateTo:state.reportMasukDateTo, onSearch:'setReportMasukSearch', onDateFrom:'setReportMasukDateFrom', onDateTo:'setReportMasukDateTo', onReset:'resetReportMasukFilters', extraActive: !!(state.reportMasukLocation || state.reportMasukSupplier || state.reportMasukCategories.length)})}
       </div>
+      ${base.loading ? `<div class="lock-note">Memuat data penerimaan untuk rentang tanggal ini…</div>` : ''}
+      ${(!base.loading && base.truncated && !base.ranged) ? `<div class="lock-note">Hanya 5.000 baris penerimaan terbaru yang dimuat tanpa filter tanggal. Pilih rentang tanggal untuk melihat data yang lebih lama.</div>` : ''}
+      ${(!base.loading && base.truncated && base.ranged) ? `<div class="lock-note">Rentang ini punya lebih dari ${REPORT_MASUK_RANGE_CAP.toLocaleString('id-ID')} baris, sebagian belum tampil. Persempit rentang tanggalnya.</div>` : ''}
       <div class="table-scroll">
         <table>
           <thead><tr><th>Tanggal</th><th>No. Penerimaan</th><th>Supplier</th><th>Lokasi</th><th class="num">Total Nilai</th></tr></thead>
           <tbody>
-            ${pageDocs.length===0 ? `<tr class="empty-row"><td colspan="5">Tidak ada penerimaan yang cocok.</td></tr>` :
+            ${pageDocs.length===0 ? `<tr class="empty-row"><td colspan="5">${base.loading ? 'Memuat…' : 'Tidak ada penerimaan yang cocok.'}</td></tr>` :
               pageDocs.map(d=>{
                 const first = d.lines[0];
                 const total = d.lines.reduce((s,l)=>s+(l.totalValue||0),0);
@@ -10793,7 +10863,7 @@ function renderReportMasuk(){
   `;
 }
 function reportMasukFilteredDocs(){
-  let docs = groupByDocNumber(state.receivingTransactions.filter(t=>t.type==='in'));
+  let docs = groupByDocNumber(reportMasukBase().lines);
   if(state.reportMasukLocation) docs = docs.filter(d=>d.lines.some(l=>l.toWarehouseId===state.reportMasukLocation));
   if(state.reportMasukSupplier) docs = docs.filter(d=>d.lines[0].supplierId===state.reportMasukSupplier);
   if(state.reportMasukCategories.length) docs = docs.filter(d=>d.lines.some(l=>{ const it=itemById(l.itemId); return it && state.reportMasukCategories.includes(it.category); }));
@@ -10810,6 +10880,7 @@ function reportMasukFilteredDocs(){
 // itself is readable without having to open the app and click into each GR.
 async function exportReportMasukExcel(){
   if(!window.XLSXStyle){ toast('Library Excel belum siap termuat, coba lagi sebentar.', true); return; }
+  if(reportMasukBase().loading){ toast('Data masih dimuat, coba lagi sebentar.', true); return; }
   const docs = reportMasukFilteredDocs();
   if(!docs.length){ toast('Tidak ada data untuk diekspor.', true); return; }
   const COLS = 7;
@@ -10876,6 +10947,7 @@ async function exportReportMasukExcel(){
    Peruntukan column without shrinking text past comfortable reading size). */
 async function exportReportMasukPdf(){
   if(!window.jspdf){ toast('Library PDF belum siap termuat, coba lagi sebentar.', true); return; }
+  if(reportMasukBase().loading){ toast('Data masih dimuat, coba lagi sebentar.', true); return; }
   const docs = reportMasukFilteredDocs();
   if(!docs.length){ toast('Tidak ada data untuk diekspor.', true); return; }
   const { jsPDF } = window.jspdf;
@@ -11757,7 +11829,7 @@ function openReceivingModal(editDocNumber, draftId){
   let first = null;
   let loaded = null;
   if(isEdit){
-    const existingLines = sortLinesByIndex(state.receivingTransactions.filter(t=>t.type==='in' && t.docNumber===editDocNumber));
+    const existingLines = sortLinesByIndex(receivingDocLines(editDocNumber));
     if(existingLines.length===0) return;
     first = existingLines[0];
     if(!canEditReceivingDoc(role, first)){
