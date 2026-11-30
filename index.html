@@ -3735,7 +3735,7 @@ async function actionDeleteItem(itemId){
   await db.doc('items/'+itemId).delete();
   toast('Barang dihapus dari master data.');
 }
-async function actionBulkAddItems(rows){
+async function actionBulkAddItems(rows, onProgress){
   let added = 0, skipped = 0;
   for(const row of rows){
     const name = (row.name||'').trim();
@@ -3748,6 +3748,7 @@ async function actionBulkAddItems(rows){
     state.items.push(optimistic); itemIndex[optimistic.id] = optimistic;
     if(state.allItems) state.allItems.push(optimistic);
     added++;
+    if(onProgress) onProgress(added, rows.length);
   }
   return {added, skipped};
 }
@@ -8713,9 +8714,10 @@ function resetWipItemsFilters(){ state.wipItemsSearch=''; state.wipItemsCategory
 function setWipItemsPage(p){ state.wipItemsPage = p; render(); }
 
 /* Export / import Excel untuk Barang WIP (mirip tab Barang, tanpa stok & reorder level -- WIP tidak punya stok). */
-function exportWipItemsExcel(){
-  if(!canEditMaster(currentRole())) return;
-  const list = getWipItemsMaster();
+function exportWipItemsExcel(fileName, allWip){
+  if(!canEditMaster(currentRole())) return false;
+  // allWip=true: semua barang WIP (dipakai untuk backup otomatis), mengabaikan filter pencarian di halaman
+  const list = allWip ? state.items.filter(i=>i.category==='WIP Kitchen' || i.category==='WIP Bar') : getWipItemsMaster();
   const rows = list.map(i=>({
     'Kode Barang': i.kode || '',
     'Nama Barang': i.name || '',
@@ -8723,8 +8725,8 @@ function exportWipItemsExcel(){
     'Satuan': i.uom || '',
     'Harga per Satuan': i.lastPrice || 0,
   }));
-  if(rows.length===0){ toast('Tidak ada barang WIP untuk diekspor.', true); return; }
-  if(!window.XLSXStyle){ toast('Library Excel belum siap termuat, coba lagi sebentar.', true); return; }
+  if(rows.length===0){ toast('Tidak ada barang WIP untuk diekspor.', true); return false; }
+  if(!window.XLSXStyle){ toast('Library Excel belum siap termuat, coba lagi sebentar.', true); return false; }
   const COLS = 5;
   const ws = XLSXStyle.utils.json_to_sheet(rows);
   ws['!cols'] = [{wch:14},{wch:32},{wch:14},{wch:10},{wch:16}];
@@ -8733,7 +8735,8 @@ function exportWipItemsExcel(){
   xlStyleBody(ws, 1, rows.length+1, COLS, [4]);
   const wb = XLSXStyle.utils.book_new();
   XLSXStyle.utils.book_append_sheet(wb, ws, 'Barang WIP');
-  XLSXStyle.writeFile(wb, 'barang-wip-export.xlsx');
+  XLSXStyle.writeFile(wb, (typeof fileName==='string' && fileName) ? fileName : 'barang-wip-export.xlsx');
+  return true;
 }
 function downloadWipTemplate(){
   if(!window.XLSXStyle){ toast('Library Excel belum siap termuat, coba lagi sebentar.', true); return; }
@@ -8748,13 +8751,16 @@ function downloadWipTemplate(){
   XLSXStyle.utils.book_append_sheet(wb, ws, 'Barang WIP');
   XLSXStyle.writeFile(wb, 'template-barang-wip.xlsx');
 }
+let _wipImportJson = null, _wipImportPlan = { replaceAll:false, toDelete:[], blockers:[] };
 function openWipImportModal(){
   if(!canEditMaster(currentRole())) return;
-  importRows = [];
+  importRows = []; _wipImportJson = null; _wipImportPlan = { replaceAll:false, toDelete:[], blockers:[] };
   const body = `
     <div id="impError"></div>
-    <div class="lock-note"><b>Cara pakai:</b> klik Export Excel dulu, ubah di Excel (Nama, Satuan, Harga), lalu import file itu. Baris dicocokkan lewat <b>Kode Barang</b>: kode yang sudah ada = diperbarui (nama/satuan/harga), kode baru atau kosong = barang WIP baru (isi Kategori: WIP Kitchen / WIP Bar; kode otomatis K-xxx / B-xxx kalau kosong; kode manual harus berawalan K- untuk Kitchen atau B- untuk Bar). Kategori barang yang sudah ada tidak bisa diubah. Sel Nama/Satuan/Harga yang dikosongkan = tidak diubah. <a href="#" onclick="downloadWipTemplate(); return false;" style="color:var(--brand); font-weight:700;">Unduh template</a></div>
+    <div class="lock-note"><b>Cara pakai:</b> klik Export Excel dulu, ubah di Excel (Nama, Satuan, Harga), lalu import file itu. Baris dicocokkan lewat <b>Kode Barang</b>: kode yang sudah ada = diperbarui (nama/satuan/harga), kode baru atau kosong = barang WIP baru (isi Kategori: WIP Kitchen / WIP Bar; kode otomatis K-xxx / B-xxx kalau kosong; kode manual harus berawalan K- untuk Kitchen atau B- untuk Bar). Kategori barang yang sudah ada tidak bisa diubah. Sel Nama/Satuan/Harga yang dikosongkan = tidak diubah. Barang yang tidak ada di file <b>tidak diubah dan tidak dihapus</b> (kecuali opsi "Ganti semua" di bawah dicentang). <a href="#" onclick="downloadWipTemplate(); return false;" style="color:var(--brand); font-weight:700;">Unduh template</a></div>
     <div class="field"><label>File Excel</label><input type="file" id="impFile" accept=".xlsx,.xls" onchange="handleWipImportFile(event)"></div>
+    <label style="display:flex; gap:8px; align-items:flex-start; margin:4px 0 10px; font-weight:600; cursor:pointer;"><input type="checkbox" id="impReplaceAll" onchange="wipImportRecompute()" style="margin-top:3px;"><span>Ganti semua barang WIP dengan isi file ini <span style="font-weight:400; color:var(--danger,#b3261e);">— barang WIP lama yang kodenya tidak ada di file akan DIARSIPKAN (disembunyikan dari semua daftar)</span></span></label>
+    <div id="impReplaceBox"></div>
     <div id="impPreview"></div>
   `;
   const foot = `<button class="btn btn-outline" onclick="closeModal()">Batal</button><button class="btn btn-primary" id="impConfirmBtn" onclick="confirmWipImport()" disabled>Simpan</button>`;
@@ -8773,7 +8779,8 @@ function parseWipPrice(v){
 function handleWipImportFile(e){
   const file = e.target.files[0];
   const err = document.getElementById('impError'), preview = document.getElementById('impPreview'), confirmBtn = document.getElementById('impConfirmBtn');
-  err.innerHTML=''; preview.innerHTML=''; confirmBtn.disabled = true;
+  err.innerHTML=''; preview.innerHTML=''; confirmBtn.disabled = true; _wipImportJson = null;
+  const box0 = document.getElementById('impReplaceBox'); if(box0) box0.innerHTML='';
   if(!file) return;
   const reader = new FileReader();
   reader.onload = (ev)=>{
@@ -8781,92 +8788,186 @@ function handleWipImportFile(e){
       const wb = XLSX.read(new Uint8Array(ev.target.result), {type:'array'});
       const json = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], {defval:''});
       if(json.length===0){ err.innerHTML = errBox('File kosong atau tidak bisa dibaca.'); return; }
-      const byKode = new Map();
-      state.items.forEach(i=>{ const k=(i.kode||'').trim().toLowerCase(); if(k) byKode.set(k, i); });
-      const isWip = i=>i.category==='WIP Kitchen' || i.category==='WIP Bar';
-      const claimedNames = new Map();   // nama (huruf kecil) -> kode baris file yang memakainya
-      const seenKodes = new Set();
-      const fmtRp = n=>'Rp' + fmtNum(n);
-      importRows = json.map(row=>{
-        const name = String(importNormField(row, ['nama barang','product name','name'])).trim();
-        const kode = String(importNormField(row, ['kode barang','product code','kode','sku'])).trim();
-        const catRaw = String(importNormField(row, ['kategori','category'])).trim().toLowerCase();
-        const uomRaw = String(importNormField(row, ['satuan','uom'])).trim();
-        const priceRawVal = importNormField(row, ['harga per satuan','harga','price','unit price']);
-        const priceBlank = String(priceRawVal).trim()==='';
-        let category = '';
-        if(catRaw==='wip kitchen' || catRaw==='kitchen') category = 'WIP Kitchen';
-        else if(catRaw==='wip bar' || catRaw==='bar') category = 'WIP Bar';
-        const out = { name, kode, category, uom: uomRaw, price: 0, reorderLevel: 0, valid:false, kind:'', reason:'' };
-        const lowKode = kode.toLowerCase();
-        if(!name && !kode){ out.reason = 'Baris kosong'; return out; }
-        if(kode && seenKodes.has(lowKode)){ out.reason = 'Kode dobel di file (dilewati)'; return out; }
-        const existing = kode ? byKode.get(lowKode) : null;
-        if(existing){
-          seenKodes.add(lowKode);
-          if(!isWip(existing)){ out.reason = 'Kode ini milik barang non-WIP — tidak diubah'; return out; }
-          if(category && category!==existing.category){ out.reason = 'Kategori tidak bisa diubah lewat import'; return out; }
-          const newName = name || existing.name;
-          const newUom = uomRaw || existing.uom;
-          const newPrice = priceBlank ? (Number(existing.lastPrice)||0) : parseWipPrice(priceRawVal);
-          const lowName = newName.toLowerCase();
-          if(state.items.some(i=>i.id!==existing.id && i.name.toLowerCase()===lowName)){ out.reason = 'Nama sudah dipakai barang lain'; return out; }
-          if(claimedNames.has(lowName) && claimedNames.get(lowName)!==lowKode){ out.reason = 'Nama sama dengan baris lain di file'; return out; }
-          claimedNames.set(lowName, lowKode);
-          const ch = [];
-          if(newName!==existing.name) ch.push('Nama: ' + existing.name + ' → ' + newName);
-          if(newUom!==existing.uom) ch.push('Satuan: ' + existing.uom + ' → ' + newUom);
-          if(Math.round(newPrice)!==Math.round(Number(existing.lastPrice)||0)) ch.push('Harga: ' + fmtRp(Number(existing.lastPrice)||0) + ' → ' + fmtRp(newPrice));
-          Object.assign(out, { name:newName, uom:newUom, price:newPrice, category:existing.category, kode:existing.kode, itemId:existing.id, kind:'update' });
-          if(!ch.length){ out.price = Number(existing.lastPrice)||0; out.reason = 'Tanpa perubahan'; return out; }
-          out.valid = true; out.reason = ch.join('; '); return out;
-        }
-        // Barang baru
-        if(!name){ out.reason = 'Nama kosong'; return out; }
-        if(!category && kode){ const pre = kode.slice(0,2).toUpperCase(); if(pre==='K-') category = 'WIP Kitchen'; else if(pre==='B-') category = 'WIP Bar'; }
-        if(!category){ out.reason = 'Kategori harus WIP Kitchen / WIP Bar'; return out; }
-        out.category = category;
-        if(kode){
-          const pre = kode.slice(0,2).toUpperCase();
-          if((category==='WIP Kitchen' && pre!=='K-') || (category==='WIP Bar' && pre!=='B-')){ out.reason = 'Kode harus berawalan ' + (category==='WIP Kitchen' ? 'K-' : 'B-') + ' untuk ' + category; return out; }
-          seenKodes.add(lowKode);
-        }
-        const lowName = name.toLowerCase();
-        if(state.items.some(i=>i.name.toLowerCase()===lowName)){ out.reason = 'Nama sudah ada — isi Kode Barang-nya kalau ingin mengubah barang itu'; return out; }
-        if(claimedNames.has(lowName)){ out.reason = 'Nama sama dengan baris lain di file'; return out; }
-        claimedNames.set(lowName, lowKode);
-        out.uom = uomRaw || 'kg';
-        out.price = priceBlank ? 0 : parseWipPrice(priceRawVal);
-        out.kind = 'new'; out.valid = true; out.reason = 'Barang WIP baru';
-        return out;
-      });
-      const nNew = importRows.filter(r=>r.valid && r.kind==='new').length;
-      const nUpd = importRows.filter(r=>r.valid && r.kind==='update').length;
-      const nSkip = importRows.length - nNew - nUpd;
-      const label = r=> r.valid ? (r.kind==='new' ? 'Baru' : 'Ubah') : '—';
-      preview.innerHTML = `<div class="lock-note"><b>${nNew}</b> barang baru · <b>${nUpd}</b> diperbarui · ${nSkip} dilewati (dari ${importRows.length} baris).</div>
-        <div class="table-scroll" style="max-height:300px; overflow-y:auto; border:1px solid var(--border); border-radius:8px;">
-          <table><thead><tr><th>Aksi</th><th>Kode</th><th>Nama</th><th>Kategori</th><th>Satuan</th><th class="num">Harga</th><th>Keterangan</th></tr></thead>
-          <tbody>${importRows.map(r=>`<tr ${!r.valid?'style="opacity:.5;"':''}><td><b>${label(r)}</b></td><td>${escapeHtml(r.kode||'otomatis')}</td><td>${escapeHtml(r.name||'—')}</td><td>${escapeHtml(r.category||'—')}</td><td>${escapeHtml(r.uom||'—')}</td><td class="num">${r.kind ? fmtNum(r.price) : '—'}</td><td>${escapeHtml(r.reason||'')}</td></tr>`).join('')}</tbody></table>
-        </div>`;
-      confirmBtn.disabled = (nNew+nUpd)===0;
-      confirmBtn.textContent = 'Simpan (' + nNew + ' baru, ' + nUpd + ' diubah)';
+      _wipImportJson = json;
+      wipImportRecompute();
     }catch(ex){ err.innerHTML = errBox('Gagal membaca file. Pastikan formatnya .xlsx atau .xls.'); }
   };
   reader.readAsArrayBuffer(file);
 }
+// Kode otomatis untuk barang baru di mode "Ganti semua": dilanjutkan dari kode tertinggi yang pernah ada
+// (termasuk barang yang akan dihapus), supaya kode lama tidak dipakai ulang oleh barang lain.
+function wipAssignCodes(rows){
+  const items = state.allItems || state.items;
+  const used = new Set(items.map(i=>(i.kode||'').trim().toUpperCase()));
+  rows.forEach(r=>{ if(r.kind==='new' && r.kode) used.add(r.kode.toUpperCase()); });
+  const maxN = {K:0, B:0};
+  items.forEach(i=>{ const m = /^([KB])-(\d+)$/i.exec((i.kode||'').trim()); if(m){ const pf = m[1].toUpperCase(); maxN[pf] = Math.max(maxN[pf], parseInt(m[2],10)); } });
+  rows.forEach(r=>{
+    if(r.kind==='new' && !r.kode){
+      const pf = r.category==='WIP Kitchen' ? 'K' : 'B';
+      let code; do{ maxN[pf]++; code = pf + '-' + String(maxN[pf]).padStart(3,'0'); }while(used.has(code));
+      used.add(code); r.kode = code; r.autoKode = true;
+    }
+  });
+}
+function wipImportRecompute(){
+  const json = _wipImportJson;
+  const err = document.getElementById('impError'), preview = document.getElementById('impPreview'), confirmBtn = document.getElementById('impConfirmBtn'), box = document.getElementById('impReplaceBox');
+  if(!json || !preview) return;
+  err.innerHTML = '';
+  const replaceAll = !!(document.getElementById('impReplaceAll') || {}).checked;
+  const isWip = i=>i.category==='WIP Kitchen' || i.category==='WIP Bar';
+  const kodeOf = row=>String(importNormField(row, ['kode barang','product code','kode','sku'])).trim();
+  const byKode = new Map();
+  state.items.forEach(i=>{ const k=(i.kode||'').trim().toLowerCase(); if(k) byKode.set(k, i); });
+  // Mode "Ganti semua": barang WIP yang kodenya tidak muncul di file akan dihapus.
+  const fileKodes = new Set(json.map(r=>kodeOf(r).toLowerCase()).filter(Boolean));
+  const toDelete = replaceAll ? state.items.filter(i=>isWip(i) && !fileKodes.has((i.kode||'').trim().toLowerCase())) : [];
+  const deletedIds = new Set(toDelete.map(i=>i.id));
+  const takenByOther = (lowName, exceptId)=> state.items.some(i=>i.id!==exceptId && !deletedIds.has(i.id) && i.name.toLowerCase()===lowName);
+  const claimedNames = new Map();   // nama (huruf kecil) -> kode baris file yang memakainya
+  const seenKodes = new Set();
+  const fmtRp = n=>'Rp' + fmtNum(n);
+  importRows = json.map(row=>{
+    const name = String(importNormField(row, ['nama barang','product name','name'])).trim();
+    const kode = kodeOf(row);
+    const catRaw = String(importNormField(row, ['kategori','category'])).trim().toLowerCase();
+    const uomRaw = String(importNormField(row, ['satuan','uom'])).trim();
+    const priceRawVal = importNormField(row, ['harga per satuan','harga','price','unit price']);
+    const priceBlank = String(priceRawVal).trim()==='';
+    let category = '';
+    if(catRaw==='wip kitchen' || catRaw==='kitchen') category = 'WIP Kitchen';
+    else if(catRaw==='wip bar' || catRaw==='bar') category = 'WIP Bar';
+    const out = { name, kode, category, uom: uomRaw, price: 0, reorderLevel: 0, valid:false, kind:'', reason:'' };
+    const lowKode = kode.toLowerCase();
+    if(!name && !kode){ out.reason = 'Baris kosong'; return out; }
+    if(kode && seenKodes.has(lowKode)){ out.reason = 'Kode dobel di file (dilewati)'; return out; }
+    const existing = kode ? byKode.get(lowKode) : null;
+    if(existing){
+      seenKodes.add(lowKode);
+      if(!isWip(existing)){ out.reason = 'Kode ini milik barang non-WIP — tidak diubah'; return out; }
+      if(category && category!==existing.category){ out.reason = 'Kategori tidak bisa diubah lewat import'; return out; }
+      const newName = name || existing.name;
+      const newUom = uomRaw || existing.uom;
+      const newPrice = priceBlank ? (Number(existing.lastPrice)||0) : parseWipPrice(priceRawVal);
+      const lowName = newName.toLowerCase();
+      if(takenByOther(lowName, existing.id)){ out.reason = 'Nama sudah dipakai barang lain'; return out; }
+      if(claimedNames.has(lowName) && claimedNames.get(lowName)!==lowKode){ out.reason = 'Nama sama dengan baris lain di file'; return out; }
+      claimedNames.set(lowName, lowKode);
+      const ch = [];
+      if(newName!==existing.name) ch.push('Nama: ' + existing.name + ' → ' + newName);
+      if(newUom!==existing.uom) ch.push('Satuan: ' + existing.uom + ' → ' + newUom);
+      if(Math.round(newPrice)!==Math.round(Number(existing.lastPrice)||0)) ch.push('Harga: ' + fmtRp(Number(existing.lastPrice)||0) + ' → ' + fmtRp(newPrice));
+      Object.assign(out, { name:newName, uom:newUom, price:newPrice, category:existing.category, kode:existing.kode, itemId:existing.id, kind:'update' });
+      if(!ch.length){ out.price = Number(existing.lastPrice)||0; out.reason = 'Tanpa perubahan'; return out; }
+      out.valid = true; out.reason = ch.join('; '); return out;
+    }
+    // Barang baru
+    if(!name){ out.reason = 'Nama kosong'; return out; }
+    if(!category && kode){ const pre = kode.slice(0,2).toUpperCase(); if(pre==='K-') category = 'WIP Kitchen'; else if(pre==='B-') category = 'WIP Bar'; }
+    if(!category){ out.reason = 'Kategori harus WIP Kitchen / WIP Bar'; return out; }
+    out.category = category;
+    if(kode){
+      const pre = kode.slice(0,2).toUpperCase();
+      if((category==='WIP Kitchen' && pre!=='K-') || (category==='WIP Bar' && pre!=='B-')){ out.reason = 'Kode harus berawalan ' + (category==='WIP Kitchen' ? 'K-' : 'B-') + ' untuk ' + category; return out; }
+      seenKodes.add(lowKode);
+    }
+    const lowName = name.toLowerCase();
+    if(takenByOther(lowName, null)){ out.reason = 'Nama sudah ada — isi Kode Barang-nya kalau ingin mengubah barang itu'; return out; }
+    if(claimedNames.has(lowName)){ out.reason = 'Nama sama dengan baris lain di file'; return out; }
+    claimedNames.set(lowName, lowKode);
+    out.uom = uomRaw || 'kg';
+    out.price = priceBlank ? 0 : parseWipPrice(priceRawVal);
+    out.kind = 'new'; out.valid = true; out.reason = 'Barang WIP baru';
+    return out;
+  });
+  if(replaceAll) wipAssignCodes(importRows);
+  const nNew = importRows.filter(r=>r.valid && r.kind==='new').length;
+  const nUpd = importRows.filter(r=>r.valid && r.kind==='update').length;
+  const nSame = importRows.filter(r=>!r.valid && r.kind==='update').length;   // kode cocok, tidak ada perubahan
+  const nSkip = importRows.length - nNew - nUpd;
+  const nBad = importRows.filter(r=>!r.valid && r.kind!=='update' && r.reason!=='Baris kosong').length;
+  const label = r=> r.valid ? (r.kind==='new' ? 'Baru' : 'Ubah') : '—';
+  // Pemblokir khusus mode Ganti semua
+  const blockers = [];
+  if(replaceAll){
+    const pend = new Set(state.wipRequestTransactions.filter(t=>t.type==='wiprequest' && t.status==='menunggu').map(t=>t.docNumber)).size;
+    if(toDelete.length && pend>0) blockers.push('Masih ada <b>' + pend + ' Permintaan WIP berstatus menunggu persetujuan</b>. Selesaikan (setujui/tolak) dulu semuanya, baru ganti semua barang WIP.');
+    if(nNew + nUpd + nSame === 0) blockers.push('File ini tidak memuat satu pun barang yang valid — penggantian dibatalkan supaya tidak mengosongkan daftar.');
+    if(nBad > 0) blockers.push('<b>' + nBad + ' baris bermasalah</b> (lihat kolom Keterangan di tabel). Perbaiki dulu di Excel: pada mode Ganti semua, baris yang gagal berarti barangnya tidak akan ada.');
+  }
+  _wipImportPlan = { replaceAll, toDelete: toDelete.map(i=>i.id), blockers };
+  if(box){
+    if(!replaceAll){ box.innerHTML = ''; }
+    else{
+      box.innerHTML = `<div class="form-error" style="margin-bottom:10px;">
+          <b>Mode Ganti semua aktif.</b> <b>${toDelete.length}</b> barang WIP lama akan <b>DIARSIPKAN</b> — hilang dari Barang WIP, Inventory, dan pilihan barang (termasuk stok yang tercatat di Inventory), tapi dokumen &amp; laporan lama tetap terbaca. ${nNew} barang baru dibuat tanpa stok. Sebelum mengarsipkan, file cadangan semua barang WIP saat ini diunduh otomatis. Draft Permintaan WIP yang tersimpan di browser staf yang memakai barang lama juga sebaiknya diselesaikan/dihapus dulu. Jangan lakukan ini di tengah Stok Opname yang sedang berjalan.
+          ${blockers.length ? '<ul style="margin:8px 0 0 18px;">' + blockers.map(b=>'<li>'+b+'</li>').join('') + '</ul>' : ''}
+        </div>
+        ${toDelete.length ? `<details style="margin-bottom:10px;"><summary style="cursor:pointer; font-weight:700;">Lihat ${toDelete.length} barang yang akan diarsipkan</summary>
+          <div class="table-scroll" style="max-height:200px; overflow-y:auto; border:1px solid var(--border); border-radius:8px; margin-top:6px;"><table><thead><tr><th>Kode</th><th>Nama</th><th>Kategori</th></tr></thead><tbody>${toDelete.map(i=>`<tr><td>${escapeHtml(i.kode||'—')}</td><td>${escapeHtml(i.name)}</td><td>${escapeHtml(i.category||'')}</td></tr>`).join('')}</tbody></table></div></details>` : ''}
+        <div class="field"><label>Ketik <b>GANTI SEMUA</b> untuk melanjutkan</label><input type="text" id="impReplaceConfirm" autocomplete="off" oninput="wipImportGate()" placeholder="GANTI SEMUA"></div>`;
+    }
+  }
+  preview.innerHTML = `<div class="lock-note"><b>${nNew}</b> barang baru · <b>${nUpd}</b> diperbarui · ${nSkip} dilewati (dari ${importRows.length} baris)${replaceAll ? ' · <b style="color:var(--danger,#b3261e);">' + toDelete.length + ' diarsipkan</b>' : ''}.</div>
+    <div class="table-scroll" style="max-height:300px; overflow-y:auto; border:1px solid var(--border); border-radius:8px;">
+      <table><thead><tr><th>Aksi</th><th>Kode</th><th>Nama</th><th>Kategori</th><th>Satuan</th><th class="num">Harga</th><th>Keterangan</th></tr></thead>
+      <tbody>${importRows.map(r=>`<tr ${!r.valid?'style="opacity:.5;"':''}><td><b>${label(r)}</b></td><td>${escapeHtml(r.kode||'otomatis')}</td><td>${escapeHtml(r.name||'—')}</td><td>${escapeHtml(r.category||'—')}</td><td>${escapeHtml(r.uom||'—')}</td><td class="num">${r.kind ? fmtNum(r.price) : '—'}</td><td>${escapeHtml(r.reason||'')}</td></tr>`).join('')}</tbody></table>
+    </div>`;
+  confirmBtn.textContent = 'Simpan (' + nNew + ' baru, ' + nUpd + ' diubah' + (replaceAll ? ', ' + toDelete.length + ' diarsipkan' : '') + ')';
+  wipImportGate();
+}
+// Tombol Simpan: aktif jika ada yang disimpan; di mode Ganti semua juga harus tanpa pemblokir + kata konfirmasi benar.
+function wipImportGate(){
+  const btn = document.getElementById('impConfirmBtn'); if(!btn) return;
+  const nWork = importRows.filter(r=>r.valid).length;
+  const plan = _wipImportPlan || {};
+  if(!plan.replaceAll){ btn.disabled = nWork===0; return; }
+  const inp = document.getElementById('impReplaceConfirm');
+  const typedOk = !!inp && inp.value.trim().toUpperCase()==='GANTI SEMUA';
+  btn.disabled = !(typedOk && plan.blockers.length===0 && (nWork + plan.toDelete.length)>0);
+}
 async function confirmWipImport(){
   if(!canEditMaster(currentRole())) return;
+  const plan = _wipImportPlan || { replaceAll:false, toDelete:[], blockers:[] };
+  const replaceAll = !!plan.replaceAll;
   const rows = importRows.filter(r=>r.valid);
-  if(rows.length===0) return;
+  if(rows.length===0 && !(replaceAll && plan.toDelete.length)) return;
   const newRows = rows.filter(r=>r.kind==='new'), upRows = rows.filter(r=>r.kind==='update');
   const btn = document.getElementById('impConfirmBtn'), err = document.getElementById('impError');
+  if(replaceAll){
+    const inp = document.getElementById('impReplaceConfirm');
+    if(!inp || inp.value.trim().toUpperCase()!=='GANTI SEMUA' || plan.blockers.length){ wipImportGate(); return; }
+  }
   btn.disabled = true; btn.textContent = 'Menyimpan…';
   showLoading('Menyimpan Barang WIP…');
   const setTxt = t=>{ const el = document.getElementById('loadingText'); if(el) el.textContent = t; };
-  let addedN = 0, updatedN = 0;
+  let addedN = 0, updatedN = 0, deletedN = 0;
   try{
-    if(newRows.length){ const res = await actionBulkAddItems(newRows); addedN = res.added; }
+    if(replaceAll){
+      // 1) cek ulang langsung ke database: tidak boleh ada Permintaan WIP yang menunggu
+      setTxt('Memeriksa Permintaan WIP yang menunggu…');
+      const pendSnap = await db.collection('transactions').where('type','==','wiprequest').where('status','==','menunggu').get();
+      const pendDocs = new Set(pendSnap.docs.map(d=>d.data().docNumber)).size;
+      if(plan.toDelete.length && pendDocs>0) throw new Error('Masih ada ' + pendDocs + ' Permintaan WIP berstatus menunggu persetujuan. Selesaikan dulu semuanya, lalu ulangi. Belum ada yang diarsipkan.');
+      // 2) cadangan otomatis semua barang WIP sebelum menghapus
+      const d = new Date(), pad = n=>String(n).padStart(2,'0');
+      const stamp = d.getFullYear() + pad(d.getMonth()+1) + pad(d.getDate()) + '-' + pad(d.getHours()) + pad(d.getMinutes());
+      if(!exportWipItemsExcel('backup-barang-wip-sebelum-ganti-' + stamp + '.xlsx', true)) throw new Error('Cadangan otomatis gagal dibuat, jadi tidak ada yang diarsipkan.');
+      // 3) arsipkan barang WIP lama yang tidak ada di file. Bukan dihapus: sama seperti barang yang sudah diarsipkan
+      //    sebelumnya (archived:true), item tetap bisa dikenali oleh dokumen/laporan lama (riwayat harga, Stok Opname,
+      //    Permintaan WIP, penerimaan), hanya disembunyikan dari daftar, Inventory, dan pilihan barang.
+      const delIds = plan.toDelete.filter(id=>state.items.some(i=>i.id===id));   // yang sudah diarsipkan (percobaan sebelumnya) dilewati
+      const nowIso = new Date().toISOString(), who = currentUserName || currentRole().name || null;
+      let ddone = 0;
+      await runLimited(delIds.map(id=>async()=>{
+        await db.doc('items/' + id).update({ archived:true, archivedAt: nowIso, archivedBy: who, archivedReason: 'Ganti semua barang WIP (import Excel)' });
+        const it = itemById(id);
+        if(it){ it.archived = true; it.archivedAt = nowIso; }
+        state.items = state.items.filter(i=>i.id!==id);
+        deletedN++; ddone++; setTxt('Mengarsipkan barang WIP lama… ' + ddone + '/' + delIds.length);
+      }), 3);
+    }
     let done = 0;
     await runLimited(upRows.map(r=>async()=>{
       const fresh = await db.doc('items/' + r.itemId).get();
@@ -8882,11 +8983,15 @@ async function confirmWipImport(){
       await db.doc('items/' + r.itemId).update(upd);
       updatedN++; done++; setTxt('Memperbarui barang WIP… ' + done + '/' + upRows.length);
     }), 3);
-    hideLoading(); closeModal();
-    toast(addedN + ' barang WIP baru, ' + updatedN + ' diperbarui.');
+    if(newRows.length){
+      const res = await actionBulkAddItems(newRows, (n,t)=>setTxt('Menambah barang WIP baru… ' + n + '/' + t));
+      addedN = res.added;
+    }
+    hideLoading(); closeModal(); render();
+    toast(addedN + ' barang WIP baru, ' + updatedN + ' diperbarui' + (replaceAll ? ', ' + deletedN + ' diarsipkan' : '') + '.');
   }catch(e){
     hideLoading();
-    err.innerHTML = errBox((e && e.message ? e.message : 'Import terhenti karena kesalahan.') + ' Yang sudah tersimpan (' + addedN + ' baru, ' + updatedN + ' diperbarui) tetap masuk. Aman mengulang dengan file yang sama: baris yang sudah sama akan dilewati.');
+    err.innerHTML = errBox((e && e.message ? e.message : 'Import terhenti karena kesalahan.') + ' Yang sudah tersimpan (' + addedN + ' baru, ' + updatedN + ' diperbarui' + (replaceAll ? ', ' + deletedN + ' diarsipkan' : '') + ') tetap masuk. Aman mengulang dengan file yang sama' + (replaceAll ? ' (file cadangan sudah diunduh sebelum pengarsipan)' : ': baris yang sudah sama akan dilewati') + '.');
     btn.disabled = false; btn.textContent = 'Coba Simpan Lagi';
   }
 }
