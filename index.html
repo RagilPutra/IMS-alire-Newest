@@ -4987,6 +4987,11 @@ function renderStokOpname(){
             <button class="btn btn-outline btn-sm" onclick="confirmFixSeptemberOpnameShrinkageBug()">${ICONS.wrench||''} Perbaiki Stok Opname September (Bug Kantong Peruntukan)</button>
           </div>
           ` : ''}
+          ${isMaster && opnameCutActive(periodKey) ? `
+          <div style="display:flex; gap:8px;">
+            <button class="btn btn-outline btn-sm" onclick="openOpnameCutRepair()">${ICONS.wrench||''} Perbaiki Opname Lama (Cut Akhir Bulan)</button>
+          </div>
+          ` : ''}
         </div>
         ${opnameCutNote(periodKey).replace('margin:8px 16px 0;', 'margin:8px 0 0;')}
         ${isPastPeriod ? `<div class="cell-sub" style="margin-top:8px;">Memilih periode selain bulan berjalan — berguna kalau opname dilakukan di awal bulan berikutnya tapi mau tetap dihitung untuk bulan sebelumnya.</div>` : ''}
@@ -6614,6 +6619,270 @@ function confirmFixSeptemberOpnameShrinkageBug(){
     'Jalankan Perbaikan', false
   );
 }
+/* =========================================================
+   MASTER-ONLY REMEDIATION: Opname lama yang dikunci SEBELUM "cut akhir periode"
+   =========================================================
+   Sebelum cut ada, Stok Sistem di opname = stok hari ini, dan saat dikunci stok diset sama dengan Jumlah Fisik. Opname
+   periode lalu yang dikunci sesudah ada barang masuk/keluar (mis. opname November dikunci 1 Des) jadi MENIMPA
+   pergerakan itu: barang masuk 1 Des yang fisiknya diisi hitungan akhir November hilang dari stok, dan Laporan SO
+   memuat angka sistem/fisik yang sudah tercampur pergerakan bulan berikutnya.
+
+   Alat ini menghitung ulang per barang pergerakan (masuk, transfer/Permintaan, Edit Stok) yang terjadi antara akhir periode
+   dan saat opname dikunci (N), lalu, hanya untuk baris yang dicentang Master:
+   - Baris dengan selisih != 0 ("Pulihkan"): stok live ditambah N (pergerakan yang tertimpa dikembalikan), dan catatan SO dibetulkan:
+     Stok Sistem per akhir periode = sistem lama - N, selisih dihitung ulang terhadap fisik yang sama.
+   - Baris dengan selisih = 0 ("Catatan"): fisik sama dengan sistem berarti angkanya belum diketik (default = stok hari itu). Stok TIDAK diubah;
+     catatan SO dibetulkan menjadi per akhir periode (sistem & fisik dikurangi N).
+   Setiap perbaikan dicatat di Barang Bergerak; baris yang sudah diperbaiki ditandai (cutFixedLines) sehingga tidak bisa diterapkan dua kali. */
+let opnameRepairPlan = null;
+function opnameRepairNet(locationId, txs, cutIso, lockIso){
+  const m = {};
+  txs.forEach(t=>{
+    if(!t || !t.itemId || !OPNAME_CUT_TYPES[t.type] || t.type==='opname') return;
+    if(t.status && t.status !== 'completed') return;
+    const c = t.createdAt || ''; if(c < cutIso || c >= lockIso) return;
+    const q = Number(t.qty)||0; if(!q) return;
+    const e = m[t.itemId] || (m[t.itemId] = { pos:{}, neg:0, n:0 });
+    if(t.toWarehouseId === locationId){
+      const b = ((t.type==='in' || t.type==='adjustment') && t.peruntukan) ? t.peruntukan : 'mix';
+      e.pos[b] = Math.round(((e.pos[b]||0) + q) * 1000) / 1000;
+      e.n = Math.round((e.n + q) * 1000) / 1000;
+    }
+    if(t.fromWarehouseId === locationId){
+      e.neg = Math.round((e.neg + q) * 1000) / 1000;
+      e.n = Math.round((e.n - q) * 1000) / 1000;
+    }
+  });
+  return m;
+}
+function opnameRepairLines(locationId, detail, txs, cutIso, lockIso){
+  const net = opnameRepairNet(locationId, txs, cutIso, lockIso);
+  const fixedMap = detail.cutFixedLines || {};
+  const lines = [];
+  (detail.items||[]).forEach(it=>{
+    if(it.addedType) return;
+    if(fixedMap[it.itemId] != null) return;
+    const e = net[it.itemId]; if(!e || Math.abs(e.n) < 0.0005) return;
+    const item = itemById(it.itemId);
+    const price = it.price||0, N = e.n;
+    const sysOld = it.systemQty||0, phyOld = it.physicalQty||0, selOld = it.selisih||0;
+    const kind = Math.abs(selOld) > 0.0001 ? 'pulihkan' : 'catatan';
+    const sysNew = Math.max(0, Math.round((sysOld - N) * 1000) / 1000);
+    const phyNew = kind==='catatan' ? Math.max(0, Math.round((phyOld - N) * 1000) / 1000) : phyOld;
+    const selNew = Math.round((phyNew - sysNew) * 1000) / 1000;
+    const stockNow = stockQty(locationId, it.itemId);
+    lines.push({
+      itemId: it.itemId, name: it.itemName, uom: (item && item.uom) || it.uom || '', kind, N, pos: e.pos, neg: e.neg,
+      sysOld, phyOld, selOld, sysNew, phyNew, selNew, price, stockNow,
+      stockAfter: kind==='pulihkan' ? Math.max(0, Math.round((stockNow + N) * 1000) / 1000) : stockNow,
+      checked: true,
+    });
+  });
+  lines.sort((a,b)=>Math.abs(b.N*b.price) - Math.abs(a.N*a.price));
+  return lines;
+}
+// Salinan detail dengan baris terpilih diperbaiki + total dihitung ulang (rumus sama dengan actionSubmitOpnameCount).
+function opnameRepairBuildDetail(locationId, detail, lines){
+  const nd = JSON.parse(JSON.stringify(detail));
+  const chosen = {}; lines.filter(l=>l.checked).forEach(l=>{ chosen[l.itemId] = l; });
+  nd.items.forEach(it=>{
+    const l = chosen[it.itemId]; if(!l) return;
+    it.systemQty = l.sysNew; it.physicalQty = l.phyNew; it.selisih = l.selNew;
+    it.nilaiFisik = l.phyNew * (it.price||0);
+    it.nilaiSelisih = l.selNew * (it.price||0);
+    if(it.peruntukanQty && l.kind==='catatan'){
+      const b = {}; PERUNTUKAN_OPTIONS.forEach(p=>{ b[p.id] = Math.max(0, (it.peruntukanQty[p.id]||0) - (l.pos[p.id]||0)); });
+      const sum = PERUNTUKAN_OPTIONS.reduce((s,p)=>s + b[p.id], 0);
+      if(sum <= 0.0005){ PERUNTUKAN_OPTIONS.forEach(p=>{ b[p.id] = 0; }); b.mix = l.phyNew; }
+      else { const f = l.phyNew / sum; PERUNTUKAN_OPTIONS.forEach(p=>{ b[p.id] = Math.round(b[p.id] * f * 1000) / 1000; }); }
+      it.peruntukanQty = b;
+    }
+  });
+  let totalValue = 0, systemTotalValue = 0;
+  nd.items.forEach(it=>{
+    totalValue += (it.nilaiFisik!=null ? it.nilaiFisik : (it.physicalQty||0) * (it.price||0));
+    if(!it.addedType) systemTotalValue += (it.systemQty||0) * (it.price||0);
+  });
+  nd.totalValue = totalValue;
+  nd.totalUsedValue = systemTotalValue - totalValue;
+  if(isStorageWarehouse(locationId)){
+    const pv = {}; PERUNTUKAN_OPTIONS.forEach(p=>{ pv[p.id] = 0; });
+    nd.items.forEach(it=>{
+      if(!it.peruntukanQty) return;
+      if(it.addedType==='goods'){ pv[it.addedPeruntukan||'mix'] += (it.nilaiFisik||0); return; }
+      PERUNTUKAN_OPTIONS.forEach(p=>{ pv[p.id] += (it.peruntukanQty[p.id]||0) * (it.price||0); });
+    });
+    nd.peruntukanValues = pv;
+  }
+  return nd;
+}
+async function openOpnameCutRepair(){
+  if(currentRole().kind !== 'master'){ toast('Hanya Master yang bisa menjalankan ini.', true); return; }
+  const periodKey = state.opnamePeriod || currentPeriodKey();
+  if(!opnameCutActive(periodKey)){ toast('Periode ini belum lewat, tidak ada yang perlu diperbaiki.', true); return; }
+  const cutIso = opnameCutIso(periodKey);
+  showLoading('Menghitung pergerakan sesudah akhir ' + periodLabel(periodKey) + '…');
+  try{
+    const sSnap = await db.doc('opnameSessions/' + periodKey).get();
+    const sess = (sSnap && sSnap.exists) ? sSnap.data() : null;
+    if(!sess){ hideLoading(); toast('Belum ada opname untuk ' + periodLabel(periodKey) + '.', true); return; }
+    const txSnap = await db.collection('transactions').where('createdAt','>=', cutIso).limit(OPNAME_CUT_CAP).get();
+    if(txSnap.docs.length >= OPNAME_CUT_CAP) throw new Error('Pergerakan sesudah akhir periode terlalu banyak untuk dimuat.');
+    const txs = txSnap.docs.map(d=>d.data());
+    const locs = [], notes = [];
+    for(const w of WAREHOUSES){
+      if(!(sess.locationsDone||{})[w.id]) continue;
+      if(sess.reopened && sess.reopened[w.id]){ notes.push(w.name + ': sedang dibuka (revisi). Kunci ulang atau "Batal Buka Kunci" dulu.'); continue; }
+      const dSnap = await db.doc('opnameDetails/' + periodKey + '__' + w.id).get();
+      if(!(dSnap && dSnap.exists)) continue;
+      const detail = dSnap.data();
+      if(detail.cutoffAt && !detail.cutFixedAt){ notes.push(w.name + ': sudah memakai cut akhir bulan, tidak perlu diperbaiki.'); continue; }
+      if(!detail.submittedAt){ notes.push(w.name + ': waktu kunci tidak tercatat, dilewati.'); continue; }
+      const lines = opnameRepairLines(w.id, detail, txs, cutIso, detail.submittedAt);
+      if(lines.length) locs.push({ locationId: w.id, detail, lines });
+      else notes.push(w.name + ': tidak ada pergerakan sesudah akhir periode yang tertimpa' + (detail.cutFixedAt ? ' (sudah pernah diperbaiki)' : '') + '.');
+    }
+    hideLoading();
+    opnameRepairPlan = { periodKey, cutIso, locs, notes };
+    renderOpnameCutRepairModal();
+  }catch(err){
+    hideLoading();
+    toast(err.message || 'Gagal menghitung perbaikan. Coba lagi.', true);
+  }
+}
+function opnameRepairQtyHtml(l, q){ return fmtNum(q) + ' ' + escapeHtml(l.uom); }
+function opnameRepairLocSummary(loc){
+  const before = loc.detail;
+  const after = opnameRepairBuildDetail(loc.locationId, loc.detail, loc.lines);
+  const nChecked = loc.lines.filter(l=>l.checked).length;
+  return { nChecked, tv0: before.totalValue||0, tv1: after.totalValue||0, uv0: before.totalUsedValue||0, uv1: after.totalUsedValue||0 };
+}
+function renderOpnameCutRepairModal(){
+  const plan = opnameRepairPlan; if(!plan) return;
+  const secs = plan.locs.map((loc, li)=>{
+    const rows = loc.lines.map((l, ri)=>`<tr>
+      <td><input type="checkbox" ${l.checked?'checked':''} onchange="opnameRepairToggle(${li},${ri},this.checked)"></td>
+      <td class="cell-title">${escapeHtml(l.name)}</td>
+      <td class="num">${opnameRepairQtyHtml(l, l.sysOld)}</td>
+      <td class="num">${opnameRepairQtyHtml(l, l.phyOld)}</td>
+      <td class="num" style="color:${l.N>0?'var(--success)':'var(--danger)'};">${l.N>0?'+':''}${opnameRepairQtyHtml(l, l.N)}</td>
+      <td class="num">${opnameRepairQtyHtml(l, l.stockNow)}</td>
+      <td>${l.kind==='pulihkan'
+        ? `<b>Pulihkan stok</b> → ${opnameRepairQtyHtml(l, l.stockAfter)}<div class="cell-sub">Catatan SO: sistem ${fmtNum(l.sysNew)}, selisih ${fmtNum(l.selNew)}</div>`
+        : `<b>Catatan saja</b><div class="cell-sub">Stok tidak diubah. Catatan SO: sistem ${fmtNum(l.sysNew)}, fisik ${fmtNum(l.phyNew)}</div>`}</td>
+    </tr>`).join('');
+    return `<div class="panel" style="margin-top:12px;">
+      <div class="panel-head"><h3>${escapeHtml(whName(loc.locationId))}</h3><span class="panel-total" id="opnameRepairSum-${li}"></span></div>
+      <div class="table-scroll" style="max-height:340px; overflow:auto;"><table>
+        <thead><tr><th></th><th>Barang</th><th class="num">Sistem saat dikunci</th><th class="num">Fisik tercatat</th><th class="num">Gerak sesudah akhir bulan</th><th class="num">Stok sekarang</th><th>Perbaikan</th></tr></thead>
+        <tbody>${rows}</tbody></table></div></div>`;
+  }).join('');
+  const body = `
+    <div class="lock-note" style="margin:0 0 8px;">Opname <b>${escapeHtml(periodLabel(plan.periodKey))}</b> yang dikunci sebelum "cut akhir bulan" bisa menimpa barang yang masuk/keluar sesudah akhir bulan. Di bawah ini pergerakan antara akhir bulan dan saat dikunci. Centang baris yang mau diperbaiki.
+      <br><b>Pulihkan stok</b>: fisik yang diketik adalah hitungan akhir bulan, jadi stok sekarang ditambah gerakan itu. <b>Catatan saja</b>: fisik = sistem (angka belum diketik), stok tidak diubah, hanya catatan SO yang dibetulkan. Hapus centang kalau angka fisiknya memang hitungan hari ini.</div>
+    ${plan.locs.length ? secs : '<div class="empty-row" style="padding:18px;">Tidak ada yang perlu diperbaiki.</div>'}
+    ${plan.notes.length ? `<ul class="cell-sub" style="margin:12px 0 0 16px;">${plan.notes.map(n=>'<li>' + escapeHtml(n) + '</li>').join('')}</ul>` : ''}`;
+  const foot = `<button class="btn btn-outline" onclick="closeModal()">Tutup</button>${plan.locs.length ? `<button class="btn btn-primary" onclick="confirmApplyOpnameCutRepair()">Terapkan Perbaikan</button>` : ''}`;
+  openModal('Perbaiki Opname Lama — ' + escapeHtml(periodLabel(plan.periodKey)), body, foot, true);
+  plan.locs.forEach((loc, li)=>opnameRepairRefreshSummary(li));
+}
+function opnameRepairRefreshSummary(li){
+  const loc = opnameRepairPlan.locs[li]; const el = document.getElementById('opnameRepairSum-' + li); if(!el) return;
+  const s = opnameRepairLocSummary(loc);
+  el.innerHTML = s.nChecked + ' baris dipilih · Nilai Tercatat ' + fmtIDR(s.tv0) + ' → <b>' + fmtIDR(s.tv1) + '</b> · Selisih Nilai ' + fmtIDR(-s.uv0) + ' → <b>' + fmtIDR(-s.uv1) + '</b>';
+}
+function opnameRepairToggle(li, ri, on){
+  opnameRepairPlan.locs[li].lines[ri].checked = !!on;
+  opnameRepairRefreshSummary(li);
+}
+function confirmApplyOpnameCutRepair(){
+  const plan = opnameRepairPlan; if(!plan) return;
+  const nAll = plan.locs.reduce((s,l)=>s + l.lines.filter(x=>x.checked).length, 0);
+  const nStock = plan.locs.reduce((s,l)=>s + l.lines.filter(x=>x.checked && x.kind==='pulihkan').length, 0);
+  if(!nAll){ toast('Tidak ada baris yang dipilih.', true); return; }
+  openConfirm('Terapkan Perbaikan Opname Lama',
+    nAll + ' baris akan diperbaiki (' + nStock + ' di antaranya mengubah stok). File cadangan data lama diunduh dulu; kalau unduhan dibatalkan, perbaikan tidak dijalankan. Perbaikan tercatat di Barang Bergerak dan tiap baris hanya bisa diterapkan sekali.',
+    ()=>actionApplyOpnameCutRepair(), 'Terapkan', false);
+}
+async function opnameRepairRestore(locationId, l, periodKey){
+  const storage = isStorageWarehouse(locationId);
+  if(storage){
+    for(const pid of Object.keys(l.pos)){
+      if(l.pos[pid] > 0.0005) await adjustStock(locationId, l.itemId, l.pos[pid], pid, {allowNegative:true});
+    }
+    if(l.neg > 0.0005) await applyStorageReduction(locationId, l.itemId, -l.neg);
+  } else {
+    await adjustStock(locationId, l.itemId, l.N, null, {allowNegative:true});
+  }
+  await logTx({
+    type:'opname', status:'completed',
+    itemId: l.itemId, itemName: l.name, uom: l.uom, qty: Math.abs(l.N),
+    toWarehouseId: l.N>0 ? locationId : null, toWarehouseName: l.N>0 ? whName(locationId) : null,
+    fromWarehouseId: l.N<0 ? locationId : null, fromWarehouseName: l.N<0 ? whName(locationId) : null,
+    note: 'Koreksi cut akhir bulan — Stok Opname ' + periodLabel(periodKey) + ': pergerakan sesudah akhir periode yang tertimpa saat opname dikunci dipulihkan (' + (l.N>0?'+':'') + fmtNum(l.N) + ' ' + l.uom + ')',
+  });
+}
+async function actionApplyOpnameCutRepair(){
+  if(currentRole().kind !== 'master'){ toast('Hanya Master yang bisa menjalankan ini.', true); return; }
+  const plan = opnameRepairPlan; if(!plan) return;
+  const periodKey = plan.periodKey;
+  const stamp = new Date().toISOString().replace(/[:.]/g,'-').slice(0,19);
+  // 1) cadangan dulu
+  try{
+    const backup = { periodKey, createdAt: new Date().toISOString(), session: null, locations: [] };
+    const sSnap = await db.doc('opnameSessions/' + periodKey).get(); backup.session = (sSnap && sSnap.exists) ? sSnap.data() : null;
+    for(const loc of plan.locs){
+      if(!loc.lines.some(l=>l.checked)) continue;
+      const stSnap = await db.collection('stock').where('warehouseId','==', loc.locationId).get();
+      const ids = new Set(loc.lines.filter(l=>l.checked).map(l=>l.itemId));
+      backup.locations.push({ locationId: loc.locationId, detail: loc.detail, stock: stSnap.docs.map(d=>({id:d.id, data:d.data()})).filter(r=>ids.has(r.data.itemId)) });
+    }
+    const res = await downloadTextFile('cadangan-sebelum-perbaiki-opname-' + periodKey + '-' + stamp + '.json', 'application/json', JSON.stringify(backup));
+    if(res === 'declined'){ toast('Unduhan cadangan dibatalkan — perbaikan TIDAK dijalankan.', true); return; }
+  }catch(err){
+    toast('Gagal membuat file cadangan — perbaikan TIDAK dijalankan. ' + (err && err.message ? err.message : ''), true);
+    return;
+  }
+  // 2) terapkan per lokasi
+  const done = [];
+  let failed = null;
+  for(const loc of plan.locs){
+    const chosen = loc.lines.filter(l=>l.checked);
+    if(!chosen.length) continue;
+    const fixedLines = { ...(loc.detail.cutFixedLines||{}) };
+    try{
+      for(const l of chosen){
+        if(l.kind==='pulihkan') await opnameRepairRestore(loc.locationId, l, periodKey);
+        fixedLines[l.itemId] = l.N;
+      }
+    }catch(err){ failed = { loc, err }; }
+    // catat apa yang SUDAH berhasil (walau ada kegagalan di tengah) supaya tidak diterapkan dua kali
+    const okLines = loc.lines.filter(l=>l.checked && fixedLines[l.itemId] != null && (!loc.detail.cutFixedLines || loc.detail.cutFixedLines[l.itemId]==null));
+    if(okLines.length){
+      const nd = opnameRepairBuildDetail(loc.locationId, loc.detail, okLines.map(l=>({ ...l, checked:true })));
+      nd.cutFixedLines = fixedLines;
+      nd.cutFixedAt = new Date().toISOString();
+      nd.cutFixedBy = currentUserName || null;
+      nd.cutoffAt = plan.cutIso;
+      const sRef = db.doc('opnameSessions/' + periodKey);
+      const sSnap = await sRef.get(); const sess = (sSnap && sSnap.exists) ? sSnap.data() : null;
+      await db.doc('opnameDetails/' + periodKey + '__' + loc.locationId).set(nd);
+      if(sess){
+        await sRef.set({ ...sess,
+          locationValues: { ...(sess.locationValues||{}), [loc.locationId]: nd.totalValue },
+          locationUsedValues: { ...(sess.locationUsedValues||{}), [loc.locationId]: nd.totalUsedValue },
+          updatedAt: new Date().toISOString() });
+      }
+      done.push({ locationId: loc.locationId, n: okLines.length, nStock: okLines.filter(l=>l.kind==='pulihkan').length, tv0: loc.detail.totalValue||0, tv1: nd.totalValue });
+    }
+    if(failed) break;
+  }
+  opnameRepairPlan = null;
+  const body = `<p style="font-size:13px; color:var(--text-secondary);">${failed ? '<b style="color:var(--danger);">Berhenti karena error: ' + escapeHtml((failed.err && failed.err.message) || 'tidak diketahui') + '</b>. Baris yang sudah berhasil tidak akan diterapkan lagi kalau Mas menjalankan alat ini ulang.' : 'Selesai.'}</p>
+    <ul style="font-size:13px; color:var(--text-secondary);">${done.map(d=>`<li><b>${escapeHtml(whName(d.locationId))}</b>: ${d.n} baris diperbaiki (${d.nStock} mengubah stok). Nilai Tercatat ${fmtIDR(d.tv0)} → ${fmtIDR(d.tv1)}</li>`).join('') || '<li>Tidak ada baris yang diterapkan.</li>'}</ul>`;
+  openModal('Hasil Perbaikan Opname Lama', body, `<button class="btn btn-primary" onclick="closeModal()">Tutup</button>`);
+}
+
 async function actionFixSeptemberOpnameShrinkageBug(){
   if(currentRole().kind !== 'master'){ toast('Hanya Master yang bisa menjalankan ini.', true); return; }
   const periodKey = SEPT2026_OPNAME_FIX_PERIOD;
