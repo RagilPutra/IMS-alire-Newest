@@ -5141,6 +5141,9 @@ let opnameAddedPeruntukan = {};
 // never went through Penerimaan Barang, lastPrice may not reflect what
 // this specific addition is actually worth.
 let opnameAddedPrice = {};
+// Harga per satuan (kanonik) untuk baris tambahan, supaya Nilai Fisik ikut berubah kalau Jumlah Fisik diedit setelah barang ditambahkan.
+// Diisi malas (lazy) saat pertama kali jumlah baris itu diedit, dari pasangan (jumlah, Harga Total) yang tersimpan -- tidak ada field baru di draft.
+let opnameAddedUnit = {};
 // Tracks which items the counter has actually typed a physical count for.
 // opnameCounts still defaults every item to its system quantity right away
 // (so the diff/total math and the final submit always have a real number to
@@ -5295,6 +5298,7 @@ function openOpnameCounting(locationId){
   opnameTouched = {};
   opnameAddedPeruntukan = {};
   opnameAddedPrice = {};
+  opnameAddedUnit = {};
   opnameRevisionMeta = isRevisionOpen ? { base: {...(draftGuard.base||{})}, lockedAdded: [...(draftGuard.lockedAdded||[])], reopenedAt: draftGuard.reopenedAt||null, reopenedBy: draftGuard.reopenedBy||null } : null;
   // A revision starts from the locked numbers only (kept in the draft), NOT
   // from today's live stock -- see lockOpnameRevision().
@@ -5313,6 +5317,7 @@ function openOpnameCounting(locationId){
     opnameAdded = {...(draft.added || {})};
     opnameAddedPeruntukan = {...(draft.addedPeruntukan || {})};
     opnameAddedPrice = {...(draft.addedPrice || {})};
+    opnameAddedUnit = {};
     toast(isRevisionOpen ? 'Revisi opname ' + whName(locationId) + ' dibuka — angka sebelumnya sudah terisi.' : 'Draft opname ' + whName(locationId) + ' dilanjutkan (tersimpan terakhir ' + fmtTime(draft.updatedAt) + ').');
   }
   state.opnameSearch = ''; state.opnamePage = 1; state.opnamePeruntukan = ''; state.opnameSort = 'name_asc';
@@ -5394,8 +5399,22 @@ function opnameDraftValues(locationId, draft){
   });
   return { total, selisih, goods, wip };
 }
+function opnameAddedCanon(item, displayQty){ return srHasSmallUnit(item) ? (displayQty||0) / item.conversionQty : (displayQty||0); }
 function opnameUpdateCount(itemId, value){
+  // Baris tambahan (Tambah Barang / Tambah Barang WIP) memakai "Harga Total" manual, bukan harga terakhir x jumlah.
+  // Supaya Nilai Fisik tetap ikut berubah waktu Jumlah Fisik diedit, total itu diskalakan dengan harga per satuan
+  // yang tersirat dari (jumlah, total) sebelum diedit. Baris tambahan yang sudah terkunci di revisi punya skala sendiri
+  // (lihat opnameAddedValueFor), jadi tidak disentuh di sini.
+  const itemX = itemById(itemId);
+  const lockedAddedX = !!(opnameRevisionMeta && opnameRevisionMeta.lockedAdded && opnameRevisionMeta.lockedAdded.includes(itemId));
+  const rescaleX = !!(itemX && opnameAdded[itemId] && !lockedAddedX);
+  if(rescaleX && opnameAddedUnit[itemId]==null){
+    const c0 = opnameAddedCanon(itemX, opnameCounts[itemId]);
+    const t0 = opnameAddedPrice[itemId];
+    opnameAddedUnit[itemId] = (t0 > 0) ? (c0 > 0 ? t0 / c0 : (itemX.lastPrice||0)) : 0;
+  }
   opnameCounts[itemId] = parseQtyInput(value);
+  if(rescaleX) opnameAddedPrice[itemId] = Math.round(opnameAddedUnit[itemId] * opnameAddedCanon(itemX, opnameCounts[itemId]));
   opnameTouched[itemId] = true;
   const locationId = state.opnameCountLocation;
   const item = itemById(itemId);
@@ -5409,6 +5428,21 @@ function opnameUpdateCount(itemId, value){
   opnameSetValueCells(itemId);
   opnameUpdateTotals();
   scheduleOpnameDraftSave();
+}
+function confirmRemoveOpnameAdded(itemId){
+  const item = itemById(itemId); if(!item || !opnameAdded.hasOwnProperty(itemId)) return;
+  openModal('Hapus baris dari daftar hitung?',
+    `<p style="margin:0 0 8px;">Baris <b>${escapeHtml(item.name)}</b> (barang tambahan) akan dihapus dari daftar hitung opname ini, termasuk jumlah dan nilainya.</p><p class="cell-sub" style="margin:0;">Barangnya sendiri tetap ada di master. Kalau perlu, tambahkan lagi lewat tombol Tambah Barang / Tambah Barang WIP dengan jumlah dan harga yang benar.</p>`,
+    `<button class="btn btn-outline" onclick="closeModal()">Batal</button><button class="btn btn-danger" onclick="removeOpnameAdded('${itemId}')">Hapus baris</button>`);
+}
+function removeOpnameAdded(itemId){
+  closeModal();
+  if(!opnameAdded.hasOwnProperty(itemId)) return;
+  delete opnameCounts[itemId]; delete opnameAdded[itemId]; delete opnameAddedPrice[itemId]; delete opnameAddedUnit[itemId];
+  delete opnameAddedPeruntukan[itemId]; delete opnameTouched[itemId];
+  renderOpnameCounting();
+  scheduleOpnameDraftSave();
+  toast('Baris dihapus dari daftar hitung.');
 }
 function opnameUpdateTotals(){
   const locationId = state.opnameCountLocation;
@@ -5535,7 +5569,7 @@ function renderOpnameCounting(){
                   ${isStorage?`<td>${peruntukanLabel}</td>`:''}
                   <td>${escapeHtml(countUnit||'')}${useSmall ? `<div class="cell-sub">1 ${escapeHtml(item.uom)} = ${fmtNum(item.conversionQty)} ${escapeHtml(item.smallUnit)}</div>` : ''}</td>
                   <td class="num">${fmtNum(systemDisplay)}</td>
-                  <td class="num"><input type="text" inputmode="decimal" style="width:96px; text-align:right;" value="${touched ? fmtQtyInputValue(counted) : ''}" placeholder="0" oninput="formatQtyInput(this); opnameUpdateCount('${item.id}', this.value)"></td>
+                  <td class="num"><input type="text" inputmode="decimal" style="width:96px; text-align:right;" value="${touched ? fmtQtyInputValue(counted) : ''}" placeholder="0" oninput="formatQtyInput(this); opnameUpdateCount('${item.id}', this.value)">${(isAdded && !(opnameRevisionMeta && opnameRevisionMeta.lockedAdded && opnameRevisionMeta.lockedAdded.includes(item.id))) ? `<div class="cell-sub"><a href="#" onclick="confirmRemoveOpnameAdded('${item.id}'); return false;" style="color:var(--danger); font-weight:600;">Hapus baris</a></div>` : ''}</td>
                   <td class="num" id="opnameDiff-${item.id}" style="color:${diffColor}; font-weight:700;">${diff===0?'—':(diff>0?'+':'')+fmtNum(diff)}</td>
                   <td class="num" id="opnameVal-${item.id}">${opnameValCellHtml(rv)}</td>
                 </tr>`;
@@ -7039,6 +7073,7 @@ function submitAddWip(){
   opnameCounts[itemId] = qty;
   opnameAdded[itemId] = 'wip';
   opnameAddedPrice[itemId] = hargaEl ? parsePriceInput(hargaEl.value) : 0;
+  delete opnameAddedUnit[itemId];
   closeModal();
   renderOpnameCounting();
   scheduleOpnameDraftSave();
@@ -7141,6 +7176,7 @@ function submitAddOpnameItem(){
   // through the dedicated "Tambah Barang WIP" flow (submitAddWip()).
   opnameAdded[itemId] = 'goods';
   opnameAddedPrice[itemId] = hargaEl ? parsePriceInput(hargaEl.value) : 0;
+  delete opnameAddedUnit[itemId];
   if(peruntukanSel) opnameAddedPeruntukan[itemId] = peruntukanSel.value;
   else delete opnameAddedPeruntukan[itemId];
   closeModal();
@@ -8893,7 +8929,7 @@ function wipImportRecompute(){
       claimedNames.set(lowName, lowKode);
       const ch = [];
       if(newName!==existing.name) ch.push('Nama: ' + existing.name + ' → ' + newName);
-      if(newUom!==existing.uom) ch.push('Satuan: ' + existing.uom + ' → ' + newUom);
+      if(newUom!==existing.uom) ch.push('Satuan: ' + existing.uom + ' → ' + newUom + ((existing.smallUnit && existing.conversionQty) ? ' ⚠ konversi Satuan Kecil tidak ikut berubah (tetap 1 ' + newUom + ' = ' + fmtNum(existing.conversionQty) + ' ' + existing.smallUnit + ') — cek lewat Edit' : ''));
       if(Math.round(newPrice)!==Math.round(Number(existing.lastPrice)||0)) ch.push('Harga: ' + fmtRp(Number(existing.lastPrice)||0) + ' → ' + fmtRp(newPrice));
       Object.assign(out, { name:newName, uom:newUom, price:newPrice, category:existing.category, kode:existing.kode, itemId:existing.id, kind:'update' });
       if(!ch.length){ out.price = Number(existing.lastPrice)||0; out.reason = 'Tanpa perubahan'; return out; }
