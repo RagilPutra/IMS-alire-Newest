@@ -3513,6 +3513,11 @@ async function actionSubmitOpnameCount(locationId, counts, periodKey, added, add
   added = added || {};
   addedPeruntukan = addedPeruntukan || {};
   addedPrice = addedPrice || {};
+  const cutOn = opnameCutActive(periodKey);
+  if(cutOn){
+    try{ await loadOpnameCut(periodKey, true); }
+    catch(err){ toast('Gagal memuat pergerakan stok sesudah akhir ' + periodLabel(periodKey) + ' — opname TIDAK disimpan. Coba lagi. (' + (err && err.message ? err.message : '') + ')', true); return false; }
+  }
   let totalValue = 0;
   let systemTotalValue = 0;
   let addedGoodsValue = 0, addedWipValue = 0;
@@ -3545,7 +3550,7 @@ async function actionSubmitOpnameCount(locationId, counts, periodKey, added, add
        any other counted item, since it's real closing-stock value either
        way; addedGoodsValue/addedWipValue just keep a separate breakdown of
        how much of that total came in through this route this period. */
-    const system = addedType ? 0 : stockQty(locationId, itemId);
+    const system = addedType ? 0 : opnameSysQty(locationId, itemId, periodKey);
     if(addedType==='wip') addedWipValue += value;
     else if(addedType==='goods') addedGoodsValue += value;
     totalValue += value;
@@ -3572,12 +3577,23 @@ async function actionSubmitOpnameCount(locationId, counts, periodKey, added, add
     let peruntukanQty = null;
     if(isStorageWarehouse(locationId)){
       peruntukanQty = {};
-      PERUNTUKAN_OPTIONS.forEach(p=>{ peruntukanQty[p.id] = stockQtyByPeruntukan(locationId, itemId, p.id); });
+      const bAtCut = opnameBucketsAtCut(locationId, itemId, periodKey);
+      PERUNTUKAN_OPTIONS.forEach(p=>{ peruntukanQty[p.id] = bAtCut[p.id] || 0; });
       if(goodsPeruntukan){
         peruntukanQty[goodsPeruntukan] = (peruntukanQty[goodsPeruntukan]||0) + delta;
       } else {
-        const split = delta < 0 ? previewStorageReduction(locationId, itemId, delta) : previewStorageIncrease(locationId, itemId, delta);
+        const split = cutOn ? opnameCutSplit(locationId, itemId, delta, periodKey, false) : (delta < 0 ? previewStorageReduction(locationId, itemId, delta) : previewStorageIncrease(locationId, itemId, delta));
         Object.keys(split).forEach(id=>{ peruntukanQty[id] = (peruntukanQty[id]||0) + split[id]; });
+      }
+      if(cutOn){
+        // Selisih dibagi menurut stok live, sedangkan dasarnya stok per akhir periode -- jaga snapshot tidak ada kantong negatif.
+        let negB = false;
+        Object.keys(peruntukanQty).forEach(id=>{ if(peruntukanQty[id] < 0){ negB = true; peruntukanQty[id] = 0; } });
+        if(negB){
+          const sumB = Object.keys(peruntukanQty).reduce((a,id)=>a + peruntukanQty[id], 0);
+          if(sumB > 0.0005){ const fB = physical / sumB; Object.keys(peruntukanQty).forEach(id=>{ peruntukanQty[id] = Math.round(peruntukanQty[id] * fB * 1000) / 1000; }); }
+          else { Object.keys(peruntukanQty).forEach(id=>{ peruntukanQty[id] = 0; }); peruntukanQty.mix = physical; }
+        }
       }
     }
     allItemsDetail.push({
@@ -3619,7 +3635,13 @@ async function actionSubmitOpnameCount(locationId, counts, periodKey, added, add
   }
   try{
     for(const line of changedLines){
-      if(isStorageWarehouse(locationId) && line.delta < 0 && line.peruntukan == null){
+      if(cutOn && isStorageWarehouse(locationId) && line.peruntukan == null){
+        // Cut akhir periode: selisih dibagi menurut kantong per akhir periode dan hanya selisih itu yang diterapkan ke stok live.
+        const spl = opnameCutSplit(locationId, line.item.id, line.delta, periodKey, true);
+        for(const pid of Object.keys(spl)){
+          if(Math.abs(spl[pid]) > 0.0005) await adjustStock(locationId, line.item.id, spl[pid], pid, {allowNegative:true});
+        }
+      } else if(isStorageWarehouse(locationId) && line.delta < 0 && line.peruntukan == null){
         // Plain recount shrinkage (not a 'goods' add with its own explicit
         // Peruntukan): draw the reduction from whichever bucket(s) actually
         // hold this item's stock -- see applyStorageReduction() -- instead
@@ -3640,7 +3662,7 @@ async function actionSubmitOpnameCount(locationId, counts, periodKey, added, add
       }
       const note = line.addedType==='goods'
         ? 'Stok Opname ' + periodLabel(periodKey) + ' — barang tambahan ditemukan saat hitung fisik' + (line.peruntukan ? ' (Peruntukan: ' + peruntukanName(line.peruntukan) + ')' : '') + ': ' + line.detail
-        : 'Stok Opname ' + periodLabel(periodKey) + ': sistem ' + fmtNum(line.system) + ' ' + line.item.uom + ' → ' + line.detail;
+        : 'Stok Opname ' + periodLabel(periodKey) + ': sistem' + (cutOn ? ' (per akhir periode) ' : ' ') + fmtNum(line.system) + ' ' + line.item.uom + ' → ' + line.detail;
       await logTx({
         type:'opname', status:'completed',
         itemId: line.item.id, itemName: line.item.name, uom: line.item.uom, qty: Math.abs(line.delta),
@@ -3667,6 +3689,7 @@ async function actionSubmitOpnameCount(locationId, counts, periodKey, added, add
       periodKey, locationId, locationName: whName(locationId),
       items: allItemsDetail, totalValue, totalUsedValue: usedValue,
       totalAddedGoodsValue: addedGoodsValue, totalAddedWipValue: addedWipValue, submittedAt: updatedAt,
+      ...(cutOn ? {cutoffAt: opnameCutIso(periodKey)} : {}),
       ...(peruntukanValues ? {peruntukanValues} : {}),
     });
     const addedCount = Object.keys(added).length;
@@ -4912,6 +4935,7 @@ function renderStokOpname(){
   const canOpname = canManageGudang(role);
   const isMaster = role.kind==='master';
   const periodKey = state.opnamePeriod || currentPeriodKey();
+  opnameCutKick(periodKey);
   const session = state.opnameSessions.find(s=>s.periodKey===periodKey);
   const locationsDone = (session && session.locationsDone) || {};
   const locationValues = (session && session.locationValues) || {};
@@ -4964,6 +4988,7 @@ function renderStokOpname(){
           </div>
           ` : ''}
         </div>
+        ${opnameCutNote(periodKey).replace('margin:8px 16px 0;', 'margin:8px 0 0;')}
         ${isPastPeriod ? `<div class="cell-sub" style="margin-top:8px;">Memilih periode selain bulan berjalan — berguna kalau opname dilakukan di awal bulan berikutnya tapi mau tetap dihitung untuk bulan sebelumnya.</div>` : ''}
         ${canOpname ? `<div class="cell-sub" style="margin-top:6px;">1 file mencakup semua lokasi — isi kolom Jumlah Fisik, lalu upload lagi di sini untuk memproses semuanya sekaligus.</div>` : ''}
       </div>
@@ -5161,6 +5186,142 @@ let opnameTouched = {};
    These functions save that in-progress count to an opnameDrafts doc
    (locationId+periodKey) so it survives a reload and resumes exactly where
    it was left, without needing to finish counting in one sitting. */
+/* ---------- Cut akhir periode ------------------------------------------------
+   Stok Opname untuk periode yang sudah lewat (mis. opname November dikerjakan 1 Des) dibandingkan terhadap
+   stok PER AKHIR periode itu, bukan stok hari ini. Stok per akhir periode = stok sekarang dikurangi semua
+   pergerakan yang tercatat sejak awal bulan berikutnya (barang masuk, transfer/Permintaan, edit stok, dan
+   penyesuaian opname lain). Saat opname dikunci, stok asli hanya disesuaikan sebesar (hitung fisik - stok per
+   akhir periode), jadi barang yang masuk/keluar setelah akhir periode tidak ikut dihitung di opname dan tidak
+   tertimpa. Untuk periode berjalan (belum lewat) semuanya sama seperti sebelumnya: memakai stok sekarang. */
+const OPNAME_CUT_CAP = 50000;
+const OPNAME_CUT_TYPES = { in:1, transfer:1, adjustment:1, opname:1 };
+let opnameCutCache = {};     // periodKey -> {iso, delta:{'lokasi__barang':qty}, bdelta:{'lokasi__barang__peruntukan':qty}, at, sig}
+let opnameCutInflight = {};  // periodKey -> Promise
+function opnameCutIso(periodKey){
+  const p = String(periodKey||'').split('-'); const y = parseInt(p[0],10), m = parseInt(p[1],10);
+  if(!y || !m) return null;
+  const ny = m===12 ? y+1 : y, nm = m===12 ? 1 : m+1;
+  const d = new Date(ny + '-' + String(nm).padStart(2,'0') + '-01T00:00:00+07:00');
+  return isNaN(d.getTime()) ? null : d.toISOString();
+}
+function opnameCutActive(periodKey){ const iso = opnameCutIso(periodKey); return !!iso && Date.now() >= Date.parse(iso); }
+function loadOpnameCut(periodKey, force){
+  const iso = opnameCutIso(periodKey);
+  if(!iso || !opnameCutActive(periodKey)) return Promise.resolve(null);
+  if(!force && opnameCutInflight[periodKey]) return opnameCutInflight[periodKey];
+  const p = (async ()=>{
+    const snap = await db.collection('transactions').where('createdAt','>=', iso).limit(OPNAME_CUT_CAP).get();
+    const docs = snap.docs || [];
+    if(docs.length >= OPNAME_CUT_CAP) throw new Error('Pergerakan stok sesudah akhir periode terlalu banyak untuk dimuat.');
+    const delta = {}, bdelta = {}; let sum = 0, n = 0;
+    const add = (o, k, q)=>{ o[k] = Math.round(((o[k]||0) + q) * 1000) / 1000; };
+    docs.forEach(d=>{
+      const t = d.data(); if(!t || !OPNAME_CUT_TYPES[t.type]) return;
+      if(t.status && t.status !== 'completed') return;
+      if((t.createdAt||'') < iso) return;
+      const q = Number(t.qty)||0; if(!q || !t.itemId) return;
+      n++; sum += q;
+      if(t.toWarehouseId){
+        add(delta, t.toWarehouseId + '__' + t.itemId, q);
+        if((t.type==='in' || t.type==='adjustment') && isStorageWarehouse(t.toWarehouseId)) add(bdelta, t.toWarehouseId + '__' + t.itemId + '__' + (t.peruntukan||'mix'), q);
+      }
+      if(t.fromWarehouseId){
+        add(delta, t.fromWarehouseId + '__' + t.itemId, -q);
+        if((t.type==='in' || t.type==='adjustment') && isStorageWarehouse(t.fromWarehouseId)) add(bdelta, t.fromWarehouseId + '__' + t.itemId + '__' + (t.peruntukan||'mix'), -q);
+      }
+    });
+    const entry = { iso, delta, bdelta, at: Date.now(), sig: n + ':' + Math.round(sum*1000) };
+    opnameCutCache[periodKey] = entry;
+    return entry;
+  })();
+  opnameCutInflight[periodKey] = p;
+  const clear = ()=>{ if(opnameCutInflight[periodKey]===p) delete opnameCutInflight[periodKey]; };
+  p.then(clear, clear);
+  return p;
+}
+// Dipanggil saat halaman Stok Opname dirender: muat (atau segarkan) data cut di latar belakang, lalu gambar ulang kalau berubah.
+function opnameCutKick(periodKey){
+  if(!opnameCutActive(periodKey) || opnameCutInflight[periodKey]) return;
+  const c = opnameCutCache[periodKey];
+  if(c && Date.now() - c.at < 30000) return;
+  const before = c ? c.sig : null;
+  loadOpnameCut(periodKey, true).then(e=>{ if(e && e.sig !== before && state.view === 'stockopname') render(); }).catch(()=>{});
+}
+function opnameSysQty(locationId, itemId, periodKey){
+  periodKey = periodKey || state.opnamePeriod || currentPeriodKey();
+  const live = stockQty(locationId, itemId);
+  if(!opnameCutActive(periodKey)) return live;
+  const c = opnameCutCache[periodKey];
+  const d = c ? (c.delta[locationId + '__' + itemId] || 0) : 0;
+  if(!d) return live;
+  const v = Math.round((live - d) * 1000) / 1000;
+  return v > 0 ? v : 0;
+}
+// Rincian per Peruntukan (Gudang Utama) per akhir periode, untuk snapshot laporan per divisi.
+function opnameBucketsAtCut(locationId, itemId, periodKey){
+  const out = {};
+  PERUNTUKAN_OPTIONS.forEach(p=>{ out[p.id] = stockQtyByPeruntukan(locationId, itemId, p.id); });
+  const target = opnameSysQty(locationId, itemId, periodKey);
+  if(Math.abs(target - stockQty(locationId, itemId)) < 0.0005) return out;
+  const c = opnameCutCache[periodKey];
+  PERUNTUKAN_OPTIONS.forEach(p=>{
+    const kd = c ? (c.bdelta[locationId + '__' + itemId + '__' + p.id] || 0) : 0;
+    out[p.id] = Math.max(0, Math.round((out[p.id] - kd) * 1000) / 1000);
+  });
+  const sum = PERUNTUKAN_OPTIONS.reduce((s,p)=>s + out[p.id], 0);
+  if(sum <= 0.0005){
+    PERUNTUKAN_OPTIONS.forEach(p=>{ out[p.id] = 0; });
+    out.mix = target;
+  } else if(Math.abs(sum - target) > 0.0005){
+    const f = target / sum;
+    PERUNTUKAN_OPTIONS.forEach(p=>{ out[p.id] = Math.round(out[p.id] * f * 1000) / 1000; });
+  }
+  return out;
+}
+// Baris yang belum diketik (angka = default "sama dengan stok sistem") diset ke stok per akhir periode; baris yang diketik/tambahan tetap.
+function opnameRebaseUntouched(locationId, periodKey, counts, touched, added){
+  Object.keys(counts).forEach(id=>{
+    if((touched && touched[id]) || (added && added.hasOwnProperty(id))) return;
+    const itX = itemById(id); if(!itX) return;
+    const q = opnameSysQty(locationId, id, periodKey);
+    if(q > 0) counts[id] = srHasSmallUnit(itX) ? q * itX.conversionQty : q; else delete counts[id];
+  });
+  return counts;
+}
+// Pembagian selisih opname per Peruntukan (Gudang Utama) saat cut: proporsional terhadap kantong PER AKHIR PERIODE (bukan stok hari ini).
+// capLive=true (saat menulis): pengurangan tidak melebihi isi kantong live.
+function opnameCutSplit(locationId, itemId, delta, periodKey, capLive){
+  const amt = Math.round(Math.abs(delta) * 1000) / 1000;
+  const sign = delta < 0 ? -1 : 1;
+  if(amt <= 0.0005) return {};
+  const bAt = opnameBucketsAtCut(locationId, itemId, periodKey);
+  const ids = PERUNTUKAN_OPTIONS.map(p=>p.id).filter(id=>bAt[id] > 0.0005);
+  const W = ids.reduce((a,id)=>a + bAt[id], 0);
+  if(W <= 0.0005) return { mix: sign * amt };
+  const out = {}; let remaining = amt;
+  ids.forEach((id, i)=>{
+    const last = i === ids.length - 1;
+    let share = last ? remaining : Math.round(amt * (bAt[id] / W) * 1000) / 1000;
+    if(sign < 0 && capLive) share = Math.min(share, stockQtyByPeruntukan(locationId, itemId, id));
+    share = Math.max(0, Math.min(share, remaining));
+    if(share > 0.0005) out[id] = sign * share;
+    remaining = Math.round((remaining - share) * 1000) / 1000;
+  });
+  if(sign < 0 && capLive && remaining > 0.0005){
+    PERUNTUKAN_OPTIONS.forEach(p=>{
+      if(remaining <= 0.0005) return;
+      const room = Math.max(0, stockQtyByPeruntukan(locationId, itemId, p.id) + (out[p.id]||0));
+      const take = Math.min(room, remaining);
+      if(take > 0.0005){ out[p.id] = (out[p.id]||0) - take; remaining = Math.round((remaining - take) * 1000) / 1000; }
+    });
+  }
+  return out;
+}
+function opnameCutNote(periodKey){
+  if(!opnameCutActive(periodKey)) return '';
+  if(!opnameCutCache[periodKey]) return '<div class="lock-note" style="margin:8px 16px 0; border-radius:6px;">Memuat stok per akhir ' + periodLabel(periodKey) + '…</div>';
+  return '<div class="lock-note" style="margin:8px 16px 0; border-radius:6px;"><b>Cut akhir bulan:</b> "Stok Sistem" untuk ' + periodLabel(periodKey) + ' dihitung <b>per akhir bulan itu</b>. Barang yang masuk, keluar, atau dipindah sesudahnya tidak ikut dihitung di sini dan <b>tidak tertimpa</b> saat opname dikunci (stok hanya disesuaikan sebesar selisih hitung fisik terhadap stok per akhir bulan). Isi Jumlah Fisik dengan hasil hitung pada akhir bulan itu.</div>';
+}
 function opnameDraftDocId(locationId, periodKey){ return locationId + '__' + periodKey; }
 function findOpnameDraft(locationId, periodKey){ return state.opnameDrafts.find(d=>d.locationId===locationId && d.periodKey===periodKey) || null; }
 let opnameDraftSaveTimer = null;
@@ -5272,7 +5433,14 @@ async function lockOpnameLocation(locationId, periodKey){
     if(okRev) await deleteOpnameDraft(locationId, periodKey);
     return;
   }
-  const ok = await actionSubmitOpnameCount(locationId, {...draft.counts}, periodKey, {...(draft.added||{})}, {...(draft.addedPeruntukan||{})}, {...(draft.addedPrice||{})});
+  let countsToLock = {...draft.counts};
+  if(opnameCutActive(periodKey)){
+    // Draft lama bisa menyimpan angka default (stok sistem saat itu) yang sudah termasuk barang masuk/keluar sesudah akhir periode.
+    try{ await loadOpnameCut(periodKey, true); }
+    catch(err){ toast('Gagal memuat stok per akhir ' + periodLabel(periodKey) + ' — opname TIDAK dikunci. Coba lagi.', true); return; }
+    countsToLock = opnameRebaseUntouched(locationId, periodKey, countsToLock, draft.touched||{}, draft.added||{});
+  }
+  const ok = await actionSubmitOpnameCount(locationId, countsToLock, periodKey, {...(draft.added||{})}, {...(draft.addedPeruntukan||{})}, {...(draft.addedPrice||{})});
   if(ok) await deleteOpnameDraft(locationId, periodKey);
 }
 // Flushes any not-yet-saved edit (the debounce is still pending) before
@@ -5282,7 +5450,7 @@ function backToOpnameList(){
   if(opnameDraftSaveTimer){ clearTimeout(opnameDraftSaveTimer); opnameDraftSaveTimer = null; saveOpnameDraftNow(true); }
   goto('stockopname');
 }
-function openOpnameCounting(locationId){
+async function openOpnameCounting(locationId){
   if(!canManageGudang(currentRole())){ toast('Peran ini tidak dapat melakukan Stok Opname.', true); return; }
   const periodKeyGuard = state.opnamePeriod || currentPeriodKey();
   const sessionGuard = state.opnameSessions.find(s=>s.periodKey===periodKeyGuard);
@@ -5291,6 +5459,12 @@ function openOpnameCounting(locationId){
   if(sessionGuard && sessionGuard.locationsDone && sessionGuard.locationsDone[locationId] && !isRevisionOpen){
     toast('Opname ' + whName(locationId) + ' sudah terkunci sebagai data final, tidak bisa diulang.', true);
     return;
+  }
+  if(!isRevisionOpen && opnameCutActive(periodKeyGuard)){
+    showLoading('Memuat stok per akhir ' + periodLabel(periodKeyGuard) + '…');
+    try{ await loadOpnameCut(periodKeyGuard, true); }
+    catch(err){ hideLoading(); toast('Gagal memuat stok per akhir ' + periodLabel(periodKeyGuard) + '. Coba lagi.', true); return; }
+    hideLoading();
   }
   state.opnameCountLocation = locationId;
   opnameCounts = {};
@@ -5303,7 +5477,7 @@ function openOpnameCounting(locationId){
   // A revision starts from the locked numbers only (kept in the draft), NOT
   // from today's live stock -- see lockOpnameRevision().
   if(!isRevisionOpen) state.items.forEach(item=>{
-    const qty = stockQty(locationId, item.id);
+    const qty = opnameSysQty(locationId, item.id, periodKeyGuard);
     if(qty > 0) opnameCounts[item.id] = srHasSmallUnit(item) ? qty * item.conversionQty : qty;
   });
   const periodKey = state.opnamePeriod || currentPeriodKey();
@@ -5318,6 +5492,11 @@ function openOpnameCounting(locationId){
     opnameAddedPeruntukan = {...(draft.addedPeruntukan || {})};
     opnameAddedPrice = {...(draft.addedPrice || {})};
     opnameAddedUnit = {};
+    // Cut akhir periode: baris yang belum pernah diketik (angka default = stok sistem) diset ulang ke stok per akhir periode,
+    // supaya default lama dari draft yang tersimpan setelah ada barang masuk/keluar tidak terbawa sebagai angka hitung.
+    if(!isRevisionOpen && opnameCutActive(periodKey)){
+      opnameRebaseUntouched(locationId, periodKey, opnameCounts, opnameTouched, opnameAdded);
+    }
     toast(isRevisionOpen ? 'Revisi opname ' + whName(locationId) + ' dibuka — angka sebelumnya sudah terisi.' : 'Draft opname ' + whName(locationId) + ' dilanjutkan (tersimpan terakhir ' + fmtTime(draft.updatedAt) + ').');
   }
   state.opnameSearch = ''; state.opnamePage = 1; state.opnamePeruntukan = ''; state.opnameSort = 'name_asc';
@@ -5340,7 +5519,7 @@ function opnameSystemDisplay(locationId, item){
     const sys = b ? (b.s||0) : 0;
     return srHasSmallUnit(item) ? sys * item.conversionQty : sys;
   }
-  const system = stockQty(locationId, item.id);
+  const system = opnameSysQty(locationId, item.id);
   return srHasSmallUnit(item) ? system * item.conversionQty : system;
 }
 function opnameAddedValueFor(itemId, canon, priceMap){
@@ -5385,7 +5564,10 @@ function opnameDraftValues(locationId, draft){
   Object.keys(draft.counts||{}).forEach(id=>{
     const item = itemById(id); if(!item) return;
     const useSmall = srHasSmallUnit(item);
-    const canon = useSmall ? draft.counts[id] / item.conversionQty : draft.counts[id];
+    let cntId = draft.counts[id];
+    // Cut akhir periode: baris yang belum diketik dihitung dari stok per akhir periode, bukan angka default lama di draft.
+    if(!base && opnameCutActive(draft.periodKey) && !(draft.touched||{})[id] && !(draft.added||{})[id]) cntId = opnameSysQty(locationId, id, draft.periodKey) * (useSmall ? item.conversionQty : 1);
+    const canon = useSmall ? cntId / item.conversionQty : cntId;
     const at = (draft.added||{})[id];
     const unit = (base && base[id] && base[id].pr!=null) ? base[id].pr : (item.lastPrice||0);
     if(at){
@@ -5394,7 +5576,7 @@ function opnameDraftValues(locationId, draft){
       total += v; selisih += v; if(at==='wip') wip += v; else goods += v;
       return;
     }
-    const sys = base ? (base[id] ? (base[id].s||0) : 0) : stockQty(locationId, id);
+    const sys = base ? (base[id] ? (base[id].s||0) : 0) : opnameSysQty(locationId, id, draft.periodKey);
     total += canon * unit; selisih += (canon - sys) * unit;
   });
   return { total, selisih, goods, wip };
@@ -5523,6 +5705,7 @@ function renderOpnameCounting(){
       <div class="panel-head"><h3>Hitung Fisik — ${w.name} <span style="font-weight:600; color:var(--text-secondary); font-size:12px;">(${periodLabel(state.opnamePeriod || currentPeriodKey())})</span></h3><span class="panel-total" id="opnameTotalHint"></span></div>
       ${opnameRevisionMeta ? `<div class="lock-note" style="margin:8px 16px 0; border-radius:6px; background:var(--warning-tint); color:var(--warning); border:1px solid var(--warning);"><b>Revisi opname</b> — Master membuka kunci lokasi ini${opnameRevisionMeta.reopenedAt ? ' (' + fmtDate(opnameRevisionMeta.reopenedAt) + (opnameRevisionMeta.reopenedBy ? ', oleh ' + escapeHtml(opnameRevisionMeta.reopenedBy) : '') + ')' : ''}. Angka yang kamu masukkan sebelumnya sudah terisi; "Stok Sistem" adalah angka sistem saat opname dulu. Ubah yang salah, lalu dari menu Stok Opname tandai hampir final dan kunci lagi dengan ikon gembok. Stok hanya disesuaikan sebesar selisih angka lama dan baru.</div>` : ''}
       <div class="cell-sub" style="padding:8px 16px 0;" id="opnameDraftStatus">${draftStatusInitial}</div>
+      ${opnameRevisionMeta ? '' : opnameCutNote(periodKeyNow)}
       <div class="lock-note" style="margin:8px 16px 0; border-radius:6px;">Progres hitung di halaman ini otomatis tersimpan sebagai draft. Boleh ditinggal kapan saja (mis. lanjut ke menu lain) — nanti tinggal buka lagi "Lanjutkan Opname" untuk ${w.name} dari menu Stok Opname untuk melanjutkan dari posisi terakhir.</div>
       <div class="filter-row">
         <input type="text" id="opnameSearchInput" style="flex:1; min-width:200px;" placeholder="Cari barang…" value="${escapeHtml(state.opnameSearch)}" oninput="setOpnameSearch(this.value)">
@@ -7184,8 +7367,14 @@ function submitAddOpnameItem(){
   scheduleOpnameDraftSave();
   toast('Barang ditambahkan ke daftar hitung (akan ikut menyesuaikan stok saat opname ini disimpan).');
 }
-function exportOpnameTemplateAll(){
+async function exportOpnameTemplateAll(){
   const periodKey = state.opnamePeriod || currentPeriodKey();
+  if(opnameCutActive(periodKey)){
+    showLoading('Memuat stok per akhir ' + periodLabel(periodKey) + '…');
+    try{ await loadOpnameCut(periodKey, true); }
+    catch(err){ hideLoading(); toast('Gagal memuat stok per akhir ' + periodLabel(periodKey) + '. Coba lagi.', true); return; }
+    hideLoading();
+  }
   const rows = [];
   WAREHOUSES.forEach(w=>{
     const addedItemIds = new Set();
@@ -7194,7 +7383,7 @@ function exportOpnameTemplateAll(){
     // "STOCK OPNAME" di atas) -- di lokasi lain kolom ini dikosongkan.
     const showPeruntukan = isStorageWarehouse(w.id);
     state.items.forEach(item=>{
-      const qty = stockQty(w.id, item.id);
+      const qty = opnameSysQty(w.id, item.id, periodKey);
       if(qty <= 0) return;
       addedItemIds.add(item.id);
       const useSmall = srHasSmallUnit(item);
@@ -7275,8 +7464,13 @@ function handleOpnameImportAllFile(inputEl){
   if(!file) return;
   showLoading('Membaca file Excel…');
   const reader = new FileReader();
-  reader.onload = function(e){
+  reader.onload = async function(e){
     try{
+      const periodKeyImp = state.opnamePeriod || currentPeriodKey();
+      if(opnameCutActive(periodKeyImp)){
+        try{ await loadOpnameCut(periodKeyImp, true); }
+        catch(err){ hideLoading(); inputEl.value = ''; toast('Gagal memuat stok per akhir ' + periodLabel(periodKeyImp) + '. Coba lagi.', true); return; }
+      }
       const data = new Uint8Array(e.target.result);
       const wb = XLSX.read(data, {type:'array'});
       const sheet = wb.Sheets[wb.SheetNames[0]];
@@ -7308,7 +7502,7 @@ function handleOpnameImportAllFile(inputEl){
         // e.g. from before that picker fix) is left alone -- this only
         // blocks NEW rows from sneaking in.
         const isWipCategory = item.category==='WIP Kitchen' || item.category==='WIP Bar';
-        if(isWipCategory && wipCategoryFor(w.id)!==item.category && stockQty(w.id, item.id)<=0){
+        if(isWipCategory && wipCategoryFor(w.id)!==item.category && opnameSysQty(w.id, item.id, periodKeyImp)<=0){
           wipMismatchRows.push(lokasiName + ' / ' + item.name);
           return;
         }
@@ -7325,7 +7519,7 @@ function handleOpnameImportAllFile(inputEl){
         // condition is false for any row with existing tracked stock (system
         // > 0), so that row's Peruntukan column is never read as input --
         // it stays purely informational, exactly as before.
-        const isNewAtStorage = !isWipCategory && isStorageWarehouse(w.id) && stockQty(w.id, item.id) <= 0;
+        const isNewAtStorage = !isWipCategory && isStorageWarehouse(w.id) && opnameSysQty(w.id, item.id, periodKeyImp) <= 0;
         let peruntukanId = null;
         if(isNewAtStorage){
           peruntukanId = matchPeruntukanName(row['Peruntukan']);
@@ -7355,7 +7549,7 @@ function handleOpnameImportAllFile(inputEl){
       locationIdsSeen.forEach(locId=>{
         byLocation[locId] = {};
         state.items.forEach(item=>{
-          const qty = stockQty(locId, item.id);
+          const qty = opnameSysQty(locId, item.id, periodKeyImp);
           if(qty > 0) byLocation[locId][item.id] = srHasSmallUnit(item) ? qty*item.conversionQty : qty;
         });
       });
@@ -7380,7 +7574,7 @@ function handleOpnameImportAllFile(inputEl){
       parsedRows.forEach(r=>{
         const item = itemById(r.itemId);
         const wipCategory = wipCategoryFor(r.locationId);
-        if(item && wipCategory && item.category===wipCategory && stockQty(r.locationId, r.itemId) <= 0){
+        if(item && wipCategory && item.category===wipCategory && opnameSysQty(r.locationId, r.itemId, periodKeyImp) <= 0){
           addedByLocation[r.locationId][r.itemId] = 'wip';
         } else if(r.isNewAtStorage){
           addedByLocation[r.locationId][r.itemId] = 'goods';
