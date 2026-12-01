@@ -2737,12 +2737,24 @@ async function actionEditReceivingDoc(docNumber, payload){
       // exact same qty/bucket is a net no-op anyway, so skipping it changes
       // nothing about the resulting stock.
       const stockUnchanged = !!orig && Math.abs((line.qty||0)-(orig.qty||0))<0.0005 && line.locationId===orig.toWarehouseId && peruntukan===origPeruntukan;
+      let forcedInfo = null;
       if(!stockUnchanged){
         if(orig){
           try{
             await adjustStock(orig.toWarehouseId, orig.itemId, -(orig.qty||0), origPeruntukan);
           }catch(revErr){
-            throw new Error('Tidak bisa mengubah baris "' + orig.itemName + '": ' + revErr.message + ' (barang ini kemungkinan sudah dipindah/dipakai di tempat lain sejak diterima).');
+            const missing = /tidak cukup/.test(revErr.message||'');
+            if(missing && payload.forceMissingOld && canEditMaster(currentRole())){
+              /* Master memilih tetap memindahkan: stok lokasi lama sudah hilang (mis. tertimpa opname lama). Kurangi hanya yang masih ada, lalu tambah di lokasi baru. */
+              const sd = await db.doc('stock/' + stockDocId(orig.toWarehouseId, orig.itemId, origPeruntukan)).get();
+              const curOld = (sd && sd.exists) ? (sd.data().qty||0) : 0;
+              if(curOld > 0.0005) await adjustStock(orig.toWarehouseId, orig.itemId, -curOld, origPeruntukan);
+              forcedInfo = { at: new Date().toISOString(), by: state.role || '', fromWarehouseId: orig.toWarehouseId, fromWarehouseName: whName(orig.toWarehouseId), qty: orig.qty||0, stockLamaTersisa: curOld };
+            } else {
+              const ne = new Error('Tidak bisa mengubah baris "' + orig.itemName + '": ' + revErr.message + ' (barang ini kemungkinan sudah dipindah/dipakai di tempat lain sejak diterima).');
+              ne.oldStockMissing = missing;
+              throw ne;
+            }
           }
         }
         await adjustStock(line.locationId, item.id, line.qty, peruntukan);
@@ -2756,6 +2768,7 @@ async function actionEditReceivingDoc(docNumber, payload){
         supplierId: payload.supplierId||'', supplierName: payload.supplierName||'',
         note: payload.note||'', doNumber: payload.doNumber||'', ppn: payload.ppn||0, shippingCost: payload.shippingCost||0,
         createdAt: payload.createdAt || (orig ? orig.createdAt : null),
+        ...(forcedInfo ? { masterMove: forcedInfo } : {}),
       });
     } else {
       await adjustStock(line.locationId, item.id, line.qty, peruntukan);
@@ -12464,7 +12477,9 @@ function grConfirmDeleteDraft(draftId){
    qty/price/stock. draftId: when set (and not editing), resumes that
    specific saved draft -- passed by clicking an entry in the draft list
    rendered on the Receiving page. */
+let _grForceMove = null;
 function openReceivingModal(editDocNumber, draftId){
+  _grForceMove = null;
   const role = currentRole();
   const isEdit = !!editDocNumber;
   let first = null;
@@ -12882,7 +12897,17 @@ async function submitReceivingDoc(editDocNumber){
   }));
   await submitGuarded(err, async ()=>{
     if(editDocNumber){
-      await actionEditReceivingDoc(editDocNumber, {supplierId, supplierName: supplierObj?supplierObj.name:'', lines, note, doNumber, ppn, shippingCost, createdAt});
+      const forceNow = (_grForceMove === editDocNumber);
+      try{
+        await actionEditReceivingDoc(editDocNumber, {supplierId, supplierName: supplierObj?supplierObj.name:'', lines, note, doNumber, ppn, shippingCost, createdAt, forceMissingOld: forceNow});
+      }catch(e){
+        if(e && e.oldStockMissing && !forceNow && canEditMaster(currentRole())){
+          _grForceMove = editDocNumber;
+          throw new Error(e.message + ' MASTER: kalau stok lama memang sudah hilang (mis. tertimpa opname) dan barangnya fisiknya ada di lokasi baru, klik Simpan sekali lagi. Stok lokasi baru akan ditambah sesuai jumlah, stok lokasi lama tidak dikurangi.');
+        }
+        throw e;
+      }
+      _grForceMove = null;
       return;
     }
     let attachmentId = null;
